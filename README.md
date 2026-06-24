@@ -1,10 +1,20 @@
 # tessera
 
-**Adaptive, per-block, ratio-first time-series compression.**
+**General-purpose compression with a numeric/time-series fast-path.**
 
-Most general-purpose compressors (zstd, gzip, xz) leave ratio on the table for
-numeric time-series because they ignore structure. The compression-research
-literature is consistent on two points:
+tessera compresses *anything* — bytes, text, or numeric columns — and picks a
+strategy by content:
+
+- **Arbitrary data** → bakes off the best available engine (xz / brotli / zstd /
+  zlib) per input, keeps the smallest, and stores raw if nothing helps (never
+  inflates). On a mixed corpus this beats any *single* fixed compressor.
+- **Numeric / time-series** → adaptive per-block transforms + a global entropy
+  pass, where it *beats* the general compressors outright.
+
+tessera does not reimplement an LZ engine — generic-data ratio is owned by the
+engine. Its value is automatic best-engine selection plus domain transforms
+where structure exists (the OpenZL philosophy). For numeric data, two research
+findings drive the design:
 
 1. **Cheap domain pre-transforms are the biggest ratio lever** — delta coding
    alone adds *>10 percentage points* to general compressors on time-series
@@ -50,31 +60,48 @@ paper reports it "matches Xz").
 ## Use
 
 ```python
-import numpy as np
-from tessera import encode, decode
+from tessera import compress, decompress
 
+# anything: bytes -> bytes
+blob = compress(b"arbitrary bytes ...")
+assert decompress(blob) == b"arbitrary bytes ..."
+
+# text: str -> str
+assert decompress(compress("some text")) == "some text"
+
+# numeric fast-path: int64 / float64 columns
+import numpy as np
 ts   = (1_700_000_000 + np.arange(100_000) * 60).astype(np.int64)
 vals = 100 + 50 * np.sin(np.arange(100_000) / 100.0)
-
-blob = encode([ts, vals])          # bytes; exhaustive=True picks best codec/block
-ts2, vals2 = decode(blob)
+blob = compress([ts, vals])
+ts2, vals2 = decompress(blob)
 assert ts2.tobytes() == ts.tobytes()
 ```
 
-`encode(cols, backend="lzma", exhaustive=True)` — `exhaustive=False` uses the
-cheap statistical probe (faster, near-best).
+`compress(obj, level="max", backend="lzma", exhaustive=True)` — `level` tunes the
+general path (`"fast"` for speed); `exhaustive=False` uses the cheap probe on the
+numeric path. `encode` / `decode` remain numeric-only aliases.
 
 ## Benchmark & test
 
 ```bash
-python bench/benchmark.py        # ratio vs same backend with no transform
-pytest -q                        # bit-exact round-trip across codecs/backends
+python bench/benchmark.py        # numeric: ratio vs same backend, no transform
+python bench/compare.py          # numeric: vs gzip/bzip2/xz/zstd/brotli/pcodec
+python bench/general.py          # general data: vs the fixed engines (mixed corpus)
+pytest -q                        # bit-exact round-trip (108 cases)
 ```
+
+Measured standing: on numeric/time-series tessera ranks **#2 of 8** (behind only
+pcodec, the SOTA numeric codec) and beats every general-purpose compressor; on a
+mixed general corpus its best-of-engines selection gives the **highest geomean
+ratio**, beating any single fixed compressor, and it never inflates.
 
 ## Status & roadmap
 
-**Phase 1 (done): pure-Python vertical slice.** Working end-to-end encode/decode,
-adaptive router, lzma/zlib/zstd backends, round-trip tests, benchmark harness.
+**Phase 1 (done): pure-Python slice.** General `compress` / `decompress` for
+bytes / str / numeric, adaptive numeric router, best-of-engine general path
+(xz / brotli / zstd / zlib + store-raw), round-trip tests (108), benchmark
+harnesses (numeric, SOTA comparison, general corpus).
 
 **Phase 2: native core.** Port the `codecs.py` kernels to Rust via PyO3/maturin
 (`native/`), with Python falling back to pure-Python kernels when the extension

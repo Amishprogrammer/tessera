@@ -1,31 +1,26 @@
-"""Top-level container format and the per-block transform router.
+"""General-purpose container with a numeric fast-path.
 
-Architecture: **adaptive transform per block, single global entropy pass.**
-Each column is split into fixed blocks; the router picks the best reversible
-*transform* per block (delta / XOR / RLE / raw). All transformed payloads are
-concatenated and handed to ONE entropy-backend pass. This is the Parquet-style
-"encoding then compression" split — it keeps per-block adaptivity while letting
-the entropy coder amortize its header and exploit cross-block redundancy
-(compressing each block independently loses badly to a whole-stream compressor).
+tessera compresses *any* input, picking a strategy by content:
+
+* **RAW**  (arbitrary ``bytes``) — bake-off across the available general engines
+  (xz / brotli / zstd / zlib), keep the smallest; store uncompressed if nothing
+  helps, so tessera never inflates.
+* **TEXT** (``str``) — utf-8 encoded, then RAW; decompresses back to ``str``.
+* **NUMERIC** (int64 / float64 ``ndarray`` columns) — adaptive transform per
+  1024-sample block (delta / delta-of-delta / XOR / RLE / raw) + a single global
+  entropy pass. This is where tessera *beats* general compressors.
 
 Blob layout::
 
-    magic   'TSRA'           4 bytes
-    version u8
-    backend u8               entropy backend id (entropy.BACKEND_IDS)
-    ncol    u8
-    dtype   u8 * ncol        0 = int64, 1 = float64
-    body    ...              entropy-compressed `inner`
+    magic 'TSRA'  4 | version u8 | mode u8 | <mode body>
 
-    inner (after entropy decompression):
-        nsamp u32
-        nblk  u32
-        table (ncol * nblk) of: codec u8, plen u32     # row-major: col, then block
-        payloads: concatenated transformed blocks, same order as table
+    mode RAW(0)/TEXT(2):  backend u8 | payload
+    mode NUMERIC(1):      backend u8 | ncol u8 | dtype u8*ncol | entropy(inner)
+        inner: nsamp u32 | nblk u32 | table(codec u8, plen u32)*ncol*nblk | payloads
 
-Block sample counts are derived (BLOCK_SIZE, except the last), so only payload
-lengths are stored. The transform router uses a cheap zlib(level=1) size as the
-selection oracle, then the real backend compresses once.
+The decoder is universal: mode + per-block codec ids make every blob
+self-describing. Use :func:`compress` / :func:`decompress` for anything;
+:func:`encode` / :func:`decode` remain numeric-only aliases.
 """
 import math
 import struct
@@ -35,13 +30,31 @@ import numpy as np
 
 from . import probe
 from .codecs import DECODERS, ENCODERS, FLOAT_CANDS, INT_CANDS
-from .entropy import BACKEND_IDS, DEFAULT, ID_BACKENDS, squeeze, unsqueeze
+from .entropy import BACKEND_IDS, DEFAULT, ID_BACKENDS, raw_candidates, squeeze, unsqueeze
 
 MAGIC = b"TSRA"
-VERSION = 2
+VERSION = 3
 BLOCK_SIZE = 1024
 
+MODE_RAW, MODE_NUMERIC, MODE_TEXT = 0, 1, 2
 
+
+# --------------------------------------------------------------------------- #
+# general (RAW / TEXT) path
+# --------------------------------------------------------------------------- #
+def _raw_pick(data, level):
+    """Smallest of the candidate engines, or store-raw if none helps."""
+    best_name, best = "none", bytes(data)
+    for name in raw_candidates(level):
+        c = squeeze(data, name)
+        if len(c) < len(best):
+            best_name, best = name, c
+    return BACKEND_IDS[best_name], best
+
+
+# --------------------------------------------------------------------------- #
+# numeric path
+# --------------------------------------------------------------------------- #
 def _dtype_code(arr):
     if arr.dtype == np.int64:
         return 0
@@ -54,42 +67,37 @@ def _code_dtype(code):
     return np.int64 if code == 0 else np.float64
 
 
-def _pick(blk, dtype_code, exhaustive):
-    """Choose the transform whose payload is cheapest under a fast proxy.
+def _as_cols(obj):
+    if isinstance(obj, np.ndarray):
+        return [np.ascontiguousarray(obj)]
+    if isinstance(obj, (list, tuple)) and obj and all(isinstance(c, np.ndarray) for c in obj):
+        return [np.ascontiguousarray(c) for c in obj]
+    raise TypeError(
+        "compress() accepts bytes, str, an int64/float64 ndarray, or a list of them"
+    )
 
-    Uses zlib level 1 as a stand-in for the (slower) real backend so selection
-    stays cheap; the chosen payloads are entropy-coded once, globally.
-    """
-    if exhaustive:
-        cands = INT_CANDS if dtype_code == 0 else FLOAT_CANDS
-    else:
-        cands = probe.suggest(blk, dtype_code)
+
+def _pick(blk, dtype_code, exhaustive):
+    cands = (INT_CANDS if dtype_code == 0 else FLOAT_CANDS) if exhaustive else probe.suggest(
+        blk, dtype_code
+    )
     best_id, best_payload, best_cost = None, None, None
     for cid in cands:
         payload = ENCODERS[cid](blk)
-        cost = len(zlib.compress(payload, 1))
+        cost = len(zlib.compress(payload, 1))  # cheap selection oracle
         if best_cost is None or cost < best_cost:
             best_id, best_payload, best_cost = cid, payload, cost
     return best_id, best_payload
 
 
-def encode(columns, backend=DEFAULT, exhaustive=True):
-    """Compress equal-length int64/float64 columns into a tessera blob.
-
-    exhaustive=True tries every candidate transform per block (best ratio);
-    exhaustive=False uses the cheap statistical probe shortlist (faster).
-    """
-    cols = [np.ascontiguousarray(c) for c in columns]
-    if not cols:
-        raise ValueError("need at least one column")
+def _numeric_body(cols, backend, exhaustive):
     n = len(cols[0])
     if any(len(c) != n for c in cols):
         raise ValueError("all columns must have equal length")
     codes = [_dtype_code(c) for c in cols]
     nblk = math.ceil(n / BLOCK_SIZE) if n else 0
 
-    table = bytearray()
-    payloads = bytearray()
+    table, payloads = bytearray(), bytearray()
     for ci, c in enumerate(cols):
         for b in range(nblk):
             s = b * BLOCK_SIZE
@@ -98,25 +106,18 @@ def encode(columns, backend=DEFAULT, exhaustive=True):
             payloads += payload
 
     inner = struct.pack("<II", n, nblk) + bytes(table) + bytes(payloads)
-    out = bytearray(MAGIC)
-    out += bytes([VERSION, BACKEND_IDS[backend], len(cols)])
-    out += bytes(codes)
-    out += squeeze(inner, backend)
-    return bytes(out)
+    body = bytes([BACKEND_IDS[backend], len(cols)]) + bytes(codes)
+    return body + squeeze(inner, backend)
 
 
-def decode(buf):
-    """Inverse of :func:`encode`; returns a list of numpy columns."""
-    if buf[:4] != MAGIC:
-        raise ValueError("not a tessera blob (bad magic)")
-    off = 4
-    _version, bid, ncol = buf[off], buf[off + 1], buf[off + 2]
-    off += 3
+def _numeric_decode(body):
+    bid, ncol = body[0], body[1]
+    off = 2
     backend = ID_BACKENDS[bid]
-    codes = list(buf[off : off + ncol])
+    codes = list(body[off : off + ncol])
     off += ncol
+    inner = unsqueeze(bytes(body[off:]), backend)
 
-    inner = unsqueeze(bytes(buf[off:]), backend)
     n, nblk = struct.unpack_from("<II", inner, 0)
     io = 8
     table = []
@@ -124,8 +125,7 @@ def decode(buf):
         table.append(struct.unpack_from("<BI", inner, io))
         io += 5
 
-    cols = []
-    ti = 0
+    cols, ti = [], 0
     for ci in range(ncol):
         parts = []
         for b in range(nblk):
@@ -137,3 +137,49 @@ def decode(buf):
             io += plen
         cols.append(np.concatenate(parts) if parts else np.empty(0, _code_dtype(codes[ci])))
     return cols
+
+
+# --------------------------------------------------------------------------- #
+# public API
+# --------------------------------------------------------------------------- #
+def compress(obj, *, level="max", backend=DEFAULT, exhaustive=True):
+    """Compress bytes, str, or int64/float64 ndarray column(s).
+
+    level — general-path effort ("max" best ratio, "fast" quicker).
+    backend / exhaustive — numeric-path entropy backend and codec search.
+    """
+    out = bytearray(MAGIC)
+    out += bytes([VERSION])
+    if isinstance(obj, (bytes, bytearray, memoryview)):
+        bid, body = _raw_pick(bytes(obj), level)
+        out += bytes([MODE_RAW, bid]) + body
+    elif isinstance(obj, str):
+        bid, body = _raw_pick(obj.encode("utf-8"), level)
+        out += bytes([MODE_TEXT, bid]) + body
+    else:
+        out += bytes([MODE_NUMERIC]) + _numeric_body(_as_cols(obj), backend, exhaustive)
+    return bytes(out)
+
+
+def decompress(blob):
+    """Inverse of :func:`compress`; returns bytes, str, or list of ndarrays."""
+    if blob[:4] != MAGIC:
+        raise ValueError("not a tessera blob (bad magic)")
+    mode = blob[5]
+    if mode in (MODE_RAW, MODE_TEXT):
+        bid = blob[6]
+        payload = bytes(blob[7:])
+        data = payload if bid == 0 else unsqueeze(payload, ID_BACKENDS[bid])
+        return data.decode("utf-8") if mode == MODE_TEXT else data
+    if mode == MODE_NUMERIC:
+        return _numeric_decode(blob[6:])
+    raise ValueError(f"unknown mode {mode}")
+
+
+# Back-compat numeric-only aliases.
+def encode(columns, backend=DEFAULT, exhaustive=True):
+    return compress(columns, backend=backend, exhaustive=exhaustive)
+
+
+def decode(blob):
+    return decompress(blob)
