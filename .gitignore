@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Rust (Phase 2 native core)
+native/target/
+*.so
+*.pyd
+
+# OS / editor
+.DS_Store
+*.swp
+.idea/
+.vscode/
