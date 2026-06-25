@@ -148,13 +148,17 @@ def _numeric_body(cols, backend, exhaustive):
             t, p = _native.encode_column(c.tobytes(), code, BLOCK_SIZE, exhaustive)
         else:
             t, p = _encode_col(c, code, _FRIENDLY[code])
-        # offset strategy (int only): self-packed codecs (FOR + ANS family) that
-        # bypass the global pass; keep it if it squeezes smaller for this column
-        if exhaustive and code == 0:
+        # offset strategy: self-packed codecs (FOR + ANS family) that bypass the
+        # global pass; native handles ints and (sortable-mapped) floats, pure
+        # path handles ints only. Keep it if it squeezes smaller for this column.
+        offset = None
+        if exhaustive:
             if USE_NATIVE and _native is not None:
-                to, po = _native.encode_offset_column(c.tobytes(), code, BLOCK_SIZE)
-            else:
-                to, po = _encode_col(c, code, _OFFSET[code])
+                offset = _native.encode_offset_column(c.tobytes(), code, BLOCK_SIZE)
+            elif code == 0:
+                offset = _encode_col(c, code, _OFFSET[code])
+        if offset is not None:
+            to, po = offset
             if len(squeeze(po, backend)) < len(squeeze(p, backend)):
                 t, p = to, po
         tparts.append(t)

@@ -200,6 +200,26 @@ fn unzigzag(z: u64) -> i64 {
     ((z >> 1) as i64) ^ -((z & 1) as i64)
 }
 
+// Order-preserving bijection f64-bits <-> u64, so float offset codecs can run
+// on the integer machinery and keep IEEE ordering (clustered floats -> small
+// integer residuals). Pure bit ops => bit-exact for -0.0 / NaN.
+#[inline]
+fn float_to_sortable(bits: u64) -> u64 {
+    if bits >> 63 == 1 {
+        !bits
+    } else {
+        bits | (1u64 << 63)
+    }
+}
+#[inline]
+fn sortable_to_float(s: u64) -> u64 {
+    if s >> 63 == 1 {
+        s & !(1u64 << 63)
+    } else {
+        !s
+    }
+}
+
 fn dec_for(pl: &[u8], m: usize, dst: &mut [u8]) {
     let lo = i64::from_le_bytes(pl[0..8].try_into().unwrap());
     let bits = pl[8] as u32;
@@ -695,18 +715,32 @@ fn encode_offset_column(
     while s < n {
         let m = std::cmp::min(block_size, n - s);
         let block = &data[s * 8..(s + m) * 8];
-        let mut cands: Vec<(u8, Vec<u8>)> = vec![(RAW, block.to_vec())];
+        // ints run on the block directly; floats on their order-preserving u64
+        // image (codec ids >= FOR signal that the decoder must invert it).
+        let owned;
+        let buf: &[u8] = if dtype_code == 0 {
+            block
+        } else {
+            let mut sortable = vec![0u8; m * 8];
+            for i in 0..m {
+                wr_u64(&mut sortable, i, float_to_sortable(rd_u64(block, i)));
+            }
+            owned = sortable;
+            &owned
+        };
+        let mut cands: Vec<(u8, Vec<u8>)> = Vec::new();
         if dtype_code == 0 {
-            cands.push((FOR, enc_for(block, m)));
-            cands.push((DELTA_FOR, enc_dfor(block, m)));
-            cands.push((ANS_FRAME, enc_ans_frame(block, m)));
-            cands.push((ANS_DELTA, enc_ans_delta(block, m)));
-            if let Some(p) = enc_ans_dict(block, m) {
-                cands.push((ANS_DICT, p));
-            }
-            if let Some(p) = enc_ans_dict_delta(block, m) {
-                cands.push((ANS_DICT_DELTA, p));
-            }
+            cands.push((RAW, block.to_vec()));
+        }
+        cands.push((FOR, enc_for(buf, m)));
+        cands.push((DELTA_FOR, enc_dfor(buf, m)));
+        cands.push((ANS_FRAME, enc_ans_frame(buf, m)));
+        cands.push((ANS_DELTA, enc_ans_delta(buf, m)));
+        if let Some(p) = enc_ans_dict(buf, m) {
+            cands.push((ANS_DICT, p));
+        }
+        if let Some(p) = enc_ans_dict_delta(buf, m) {
+            cands.push((ANS_DICT_DELTA, p));
         }
         let best = cands.iter().min_by_key(|c| c.1.len()).unwrap();
         table.push(best.0);
@@ -780,7 +814,7 @@ fn decode_column(
     payloads: &[u8],
     n: usize,
     block_size: usize,
-    _dtype_code: u8,
+    dtype_code: u8,
 ) -> PyResult<Py<PyBytes>> {
     let mut out = vec![0u8; n * 8];
     let mut s = 0usize;
@@ -810,6 +844,11 @@ fn decode_column(
                 return Err(pyo3::exceptions::PyValueError::new_err(format!(
                     "unknown codec id {other}"
                 )))
+            }
+        }
+        if dtype_code == 1 && cid >= FOR {
+            for i in 0..m {
+                wr_u64(dst, i, sortable_to_float(rd_u64(dst, i)));
             }
         }
         s += m;

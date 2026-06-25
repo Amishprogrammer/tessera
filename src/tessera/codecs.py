@@ -113,6 +113,22 @@ def _unzigzag(z):  # uint64 array -> int64 array
     return (z >> _U1).astype(np.int64) ^ -((z & _U1).astype(np.int64))
 
 
+_MSB = np.uint64(1 << 63)
+
+
+def _sortable_to_float(s):  # order-preserving u64 -> f64 bit pattern (u64)
+    return np.where((s >> np.uint64(63)) != 0, s & ~_MSB, ~s)
+
+
+def _finish(u, dtype):
+    """Map decoded u64 values to the column dtype. Offset codecs store ints
+    directly and floats as their order-preserving image, so floats invert."""
+    u = np.ascontiguousarray(u, dtype=np.uint64)
+    if dtype == np.float64:
+        return _sortable_to_float(u).view(np.float64)
+    return u.view(np.int64)
+
+
 def _bitpack(vals, bits):  # vals uint64 (each < 2**bits), MSB-first
     if bits == 0 or len(vals) == 0:
         return b""
@@ -142,7 +158,7 @@ def enc_for(blk):
 def dec_for(raw, dtype, n):
     lo, bits = struct.unpack_from("<qB", raw, 0)
     r = _bitunpack(raw[9:], n, bits)
-    return (r + np.uint64(lo & 0xFFFFFFFFFFFFFFFF)).view(np.int64)
+    return _finish(r + np.uint64(lo & 0xFFFFFFFFFFFFFFFF), dtype)
 
 
 def enc_dfor(blk):
@@ -161,13 +177,13 @@ def enc_dfor(blk):
 def dec_dfor(raw, dtype, n):
     v0, loz, bits = struct.unpack_from("<qQB", raw, 0)
     if n <= 1:
-        return np.array([v0] * n, dtype=np.int64)
+        return _finish(np.array([v0] * n, dtype=np.int64).view(np.uint64), dtype)
     r = _bitunpack(raw[17:], n - 1, bits)
     d = _unzigzag(r + np.uint64(loz))
     out = np.empty(n, dtype=np.int64)
     out[0] = v0
     out[1:] = np.int64(v0) + np.cumsum(d, dtype=np.int64)
-    return out
+    return _finish(out.view(np.uint64), dtype)
 
 
 # --------------------------------------------------------------------------- #
@@ -253,27 +269,27 @@ def _from_deltas(v0, z, n):
 def dec_ans_frame(raw, dtype, n):
     base = struct.unpack_from("<q", raw, 0)[0]
     res = _ans_residuals(raw, 8, n)
-    return (res + np.uint64(base & 0xFFFFFFFFFFFFFFFF)).view(np.int64)
+    return _finish(res + np.uint64(base & 0xFFFFFFFFFFFFFFFF), dtype)
 
 
 def dec_ans_delta(raw, dtype, n):
     v0 = struct.unpack_from("<q", raw, 0)[0]
     if n <= 1:
-        return np.array([v0] * n, dtype=np.int64)
+        return _finish(np.array([v0] * n, dtype=np.int64).view(np.uint64), dtype)
     base = struct.unpack_from("<Q", raw, 8)[0]
     z = _ans_residuals(raw, 16, n - 1) + np.uint64(base)
-    return _from_deltas(v0, z, n)
+    return _finish(_from_deltas(v0, z, n).view(np.uint64), dtype)
 
 
 def dec_ans_dict(raw, dtype, n):
-    return _dict_residuals(raw, 0, n).view(np.int64)
+    return _finish(_dict_residuals(raw, 0, n), dtype)
 
 
 def dec_ans_dict_delta(raw, dtype, n):
     v0 = struct.unpack_from("<q", raw, 0)[0]
     if n <= 1:
-        return np.array([v0] * n, dtype=np.int64)
-    return _from_deltas(v0, _dict_residuals(raw, 8, n - 1), n)
+        return _finish(np.array([v0] * n, dtype=np.int64).view(np.uint64), dtype)
+    return _finish(_from_deltas(v0, _dict_residuals(raw, 8, n - 1), n).view(np.uint64), dtype)
 
 
 ENCODERS = {
