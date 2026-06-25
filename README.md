@@ -39,6 +39,7 @@ INPUT  time-series columns (int64 timestamps, float64 values)
   ├─ delta-of-delta   (regular timestamps → ~0)
   ├─ XOR              (smooth floats, Gorilla/Chimp family)
   ├─ RLE              (constant / sparse runs)
+  ├─ FOR / delta-FOR  (bit-packed offsets, bounded-range ints)
   └─ raw              (incompressible fallback)
   │
   ▼  ENTROPY backend  (lzma · zlib · zstd)
@@ -113,13 +114,17 @@ between them. Build with `bash native/build.sh`. Kernels are **1.5–11× faster
 (transform/selection layer); end-to-end on the lzma path is **1.0–1.6×** because
 the xz pass now dominates — which motivates a native entropy stage next.
 
-**Phase 3: ratio upgrades.**
-- True **Elf erase** (zero low mantissa bits → more XOR trailing zeros) and
-  **Chimp128**-style leading/trailing-zero packing.
-- **Pcodec**-style quantile binning for smooth distributions (near-Shannon).
-- **FSE / tANS** entropy stage (arithmetic precision at Huffman speed) to replace
-  the general-purpose backend on the ratio path.
-- Bit-level packing of delta residuals (zigzag varint) instead of int64 arrays.
+**Phase 3 (in progress): ratio upgrades.**
+- *Done (3A):* frame-of-reference + bit-packing (`FOR`, `DELTA_FOR`) — the
+  offset-coding core of Pcodec/Sprintz. Picked per column against the
+  residual+global-entropy strategy by true compressed size, so it never
+  regresses. Closes the gap to pcodec on bounded-range integers
+  (5.89x → 6.34x ≈ pcodec's 6.40x; beats xz and zstd). Decode is in both the
+  Rust and pure paths, so blobs stay portable.
+- Native **FSE/tANS** entropy + Pcodec-style **quantile binning + ANS** as an
+  entropy path that *replaces* lzma — the remaining pcodec gap (counters,
+  sparse, smooth) is its entropy coder, not addressable by FOR alone.
+- True **Elf-erase** / Chimp128 packing for the XOR (float) path.
 - Real **Gorilla** baseline + public datasets in the benchmark.
 
 See [`docs/compression-research.md`](docs/compression-research.md) for the cited research basis.

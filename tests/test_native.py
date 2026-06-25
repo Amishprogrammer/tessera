@@ -16,6 +16,7 @@ CASES = {
     "sparse": [np.where(rng.random(4000) < 0.03, rng.random(4000), 0.0)],
     "neg0_nan": [np.array([0.0, -0.0, np.nan, 2.0, -0.0])],
     "tiny": [np.array([7], dtype=np.int64)],
+    "bounded": [rng.integers(0, 1000, 4000).astype(np.int64)],  # triggers FOR on the pure path
 }
 
 

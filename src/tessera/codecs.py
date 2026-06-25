@@ -17,7 +17,7 @@ import struct
 
 import numpy as np
 
-RAW, DELTA, DELTA_OF_DELTA, XOR, RLE = 0, 1, 2, 3, 4
+RAW, DELTA, DELTA_OF_DELTA, XOR, RLE, FOR, DELTA_FOR = 0, 1, 2, 3, 4, 5, 6
 
 
 # --------------------------------------------------------------------------- #
@@ -96,12 +96,86 @@ def dec_rle(raw, dtype, n):
     return np.repeat(values, counts).view(dtype).copy()
 
 
+# --------------------------------------------------------------------------- #
+# frame-of-reference + bit-packing (the offset-coding core of Pcodec/Sprintz)
+# --------------------------------------------------------------------------- #
+_U1 = np.uint64(1)
+_UMASK = np.uint64(0xFFFFFFFFFFFFFFFF)
+
+
+def _zigzag(d):  # int64 array -> uint64 array (maps small |x| to small values)
+    return (d.view(np.uint64) << _U1) ^ np.where(d < 0, _UMASK, np.uint64(0))
+
+
+def _unzigzag(z):  # uint64 array -> int64 array
+    return (z >> _U1).astype(np.int64) ^ -((z & _U1).astype(np.int64))
+
+
+def _bitpack(vals, bits):  # vals uint64 (each < 2**bits), MSB-first
+    if bits == 0 or len(vals) == 0:
+        return b""
+    shifts = np.arange(bits - 1, -1, -1, dtype=np.uint64)
+    bitmat = ((vals[:, None] >> shifts) & _U1).astype(np.uint8)
+    return np.packbits(bitmat.reshape(-1)).tobytes()
+
+
+def _bitunpack(buf, n, bits):  # -> uint64 array length n
+    if bits == 0 or n == 0:
+        return np.zeros(n, dtype=np.uint64)
+    flat = np.unpackbits(np.frombuffer(buf, np.uint8), count=n * bits).astype(np.uint64)
+    weights = _U1 << np.arange(bits - 1, -1, -1, dtype=np.uint64)
+    return np.sum(flat.reshape(n, bits) * weights, axis=1, dtype=np.uint64)
+
+
+def enc_for(blk):
+    n = len(blk)
+    if n == 0:
+        return struct.pack("<qB", 0, 0)
+    lo = int(blk.min())
+    r = blk.view(np.uint64) - np.uint64(lo & 0xFFFFFFFFFFFFFFFF)
+    bits = int(r.max()).bit_length()
+    return struct.pack("<qB", lo, bits) + _bitpack(r, bits)
+
+
+def dec_for(raw, dtype, n):
+    lo, bits = struct.unpack_from("<qB", raw, 0)
+    r = _bitunpack(raw[9:], n, bits)
+    return (r + np.uint64(lo & 0xFFFFFFFFFFFFFFFF)).view(np.int64)
+
+
+def enc_dfor(blk):
+    n = len(blk)
+    v0 = int(blk[0]) if n else 0
+    if n <= 1:
+        return struct.pack("<qQB", v0, 0, 0)
+    d = (blk[1:].view(np.uint64) - blk[:-1].view(np.uint64)).view(np.int64)
+    z = _zigzag(d)
+    loz = int(z.min())
+    r = z - np.uint64(loz)
+    bits = int(r.max()).bit_length()
+    return struct.pack("<qQB", v0, loz, bits) + _bitpack(r, bits)
+
+
+def dec_dfor(raw, dtype, n):
+    v0, loz, bits = struct.unpack_from("<qQB", raw, 0)
+    if n <= 1:
+        return np.array([v0] * n, dtype=np.int64)
+    r = _bitunpack(raw[17:], n - 1, bits)
+    d = _unzigzag(r + np.uint64(loz))
+    out = np.empty(n, dtype=np.int64)
+    out[0] = v0
+    out[1:] = np.int64(v0) + np.cumsum(d, dtype=np.int64)
+    return out
+
+
 ENCODERS = {
     RAW: enc_raw,
     DELTA: enc_delta,
     DELTA_OF_DELTA: enc_dod,
     XOR: enc_xor,
     RLE: enc_rle,
+    FOR: enc_for,
+    DELTA_FOR: enc_dfor,
 }
 DECODERS = {
     RAW: dec_raw,
@@ -109,9 +183,11 @@ DECODERS = {
     DELTA_OF_DELTA: dec_dod,
     XOR: dec_xor,
     RLE: dec_rle,
+    FOR: dec_for,
+    DELTA_FOR: dec_dfor,
 }
 
 # Candidate codecs per dtype. RAW is always included so the router can never do
 # worse than the entropy backend alone.
-INT_CANDS = [DELTA_OF_DELTA, DELTA, RLE, RAW]
+INT_CANDS = [DELTA_OF_DELTA, DELTA, DELTA_FOR, FOR, RLE, RAW]
 FLOAT_CANDS = [XOR, RLE, RAW]

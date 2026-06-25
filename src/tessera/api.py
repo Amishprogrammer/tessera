@@ -24,12 +24,20 @@ self-describing. Use :func:`compress` / :func:`decompress` for anything;
 """
 import math
 import struct
-import zlib
 
 import numpy as np
 
-from . import probe
-from .codecs import DECODERS, ENCODERS, FLOAT_CANDS, INT_CANDS
+from .codecs import (
+    DECODERS,
+    DELTA,
+    DELTA_FOR,
+    DELTA_OF_DELTA,
+    ENCODERS,
+    FOR,
+    RAW,
+    RLE,
+    XOR,
+)
 from .entropy import BACKEND_IDS, DEFAULT, ID_BACKENDS, raw_candidates, squeeze, unsqueeze
 
 MAGIC = b"TSRA"
@@ -85,17 +93,41 @@ def _as_cols(obj):
     )
 
 
-def _pick(blk, dtype_code, exhaustive):
-    cands = (INT_CANDS if dtype_code == 0 else FLOAT_CANDS) if exhaustive else probe.suggest(
-        blk, dtype_code
-    )
-    best_id, best_payload, best_cost = None, None, None
-    for cid in cands:
-        payload = ENCODERS[cid](blk)
-        cost = len(zlib.compress(payload, 1))  # cheap selection oracle
-        if best_cost is None or cost < best_cost:
-            best_id, best_payload, best_cost = cid, payload, cost
-    return best_id, best_payload
+def _order0_bits(buf):
+    """Order-0 (byte-histogram) entropy in bits — the cheap per-block oracle
+    used to pick a codec within one strategy."""
+    if not buf:
+        return 0.0
+    h = np.bincount(np.frombuffer(buf, np.uint8), minlength=256).astype(np.float64)
+    n = h.sum()
+    p = h[h > 0] / n
+    return float(-(p * np.log2(p)).sum() * n)
+
+
+# Two per-block strategies that must not be mixed under one global entropy pass:
+# FRIENDLY codecs leave residuals for the global pass to compress; OFFSET codecs
+# (the FOR family) self-pack and largely bypass it. We choose between them per
+# column by true (squeezed) size instead.
+_FRIENDLY = {0: [DELTA_OF_DELTA, DELTA, RLE, RAW], 1: [XOR, RLE, RAW]}
+_OFFSET = {0: [DELTA_FOR, FOR, RAW]}
+
+
+def _encode_col(c, code, cands):
+    """Per-block: pick the cheapest codec in `cands` by order-0 entropy."""
+    n = len(c)
+    nblk = math.ceil(n / BLOCK_SIZE) if n else 0
+    tb, pb = bytearray(), bytearray()
+    for b in range(nblk):
+        blk = c[b * BLOCK_SIZE : b * BLOCK_SIZE + BLOCK_SIZE]
+        best_id, best_pl, best = None, None, None
+        for cid in cands:
+            pl = ENCODERS[cid](blk)
+            k = _order0_bits(pl)
+            if best is None or k < best:
+                best, best_id, best_pl = k, cid, pl
+        tb += struct.pack("<BI", best_id, len(best_pl))
+        pb += best_pl
+    return bytes(tb), bytes(pb)
 
 
 def _numeric_body(cols, backend, exhaustive):
@@ -105,22 +137,22 @@ def _numeric_body(cols, backend, exhaustive):
     codes = [_dtype_code(c) for c in cols]
     nblk = math.ceil(n / BLOCK_SIZE) if n else 0
 
-    if USE_NATIVE and _native is not None:
-        tparts, pparts = [], []
-        for ci, c in enumerate(cols):
-            tb, pl = _native.encode_column(c.tobytes(), codes[ci], BLOCK_SIZE, exhaustive)
-            tparts.append(tb)
-            pparts.append(pl)
-        table, payloads = b"".join(tparts), b"".join(pparts)
-    else:
-        tb, pb = bytearray(), bytearray()
-        for ci, c in enumerate(cols):
-            for b in range(nblk):
-                s = b * BLOCK_SIZE
-                cid, payload = _pick(c[s : s + BLOCK_SIZE], codes[ci], exhaustive)
-                tb += struct.pack("<BI", cid, len(payload))
-                pb += payload
-        table, payloads = bytes(tb), bytes(pb)
+    tparts, pparts = [], []
+    for ci, c in enumerate(cols):
+        code = codes[ci]
+        # friendly strategy: native kernels if built, else pure
+        if USE_NATIVE and _native is not None:
+            t, p = _native.encode_column(c.tobytes(), code, BLOCK_SIZE, exhaustive)
+        else:
+            t, p = _encode_col(c, code, _FRIENDLY[code])
+        # offset strategy (int only): keep it if it squeezes smaller for this column
+        if exhaustive and code in _OFFSET:
+            to, po = _encode_col(c, code, _OFFSET[code])
+            if len(squeeze(po, backend)) < len(squeeze(p, backend)):
+                t, p = to, po
+        tparts.append(t)
+        pparts.append(p)
+    table, payloads = b"".join(tparts), b"".join(pparts)
 
     inner = struct.pack("<II", n, nblk) + table + payloads
     body = bytes([BACKEND_IDS[backend], len(cols)]) + bytes(codes)

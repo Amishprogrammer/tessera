@@ -17,6 +17,8 @@ const DELTA: u8 = 1;
 const DOD: u8 = 2;
 const XOR: u8 = 3;
 const RLE: u8 = 4;
+const FOR: u8 = 5;
+const DELTA_FOR: u8 = 6;
 
 #[inline]
 fn rd_u64(b: &[u8], i: usize) -> u64 {
@@ -169,6 +171,59 @@ fn dec_rle(pl: &[u8], _m: usize, dst: &mut [u8]) {
     }
 }
 
+// MSB-first bit unpacking, matching numpy.packbits / codecs._bitpack.
+fn bitunpack(buf: &[u8], n: usize, bits: u32) -> Vec<u64> {
+    let mut out = vec![0u64; n];
+    if bits == 0 {
+        return out;
+    }
+    let mut bitpos = 0usize;
+    for slot in out.iter_mut() {
+        let mut v = 0u64;
+        for _ in 0..bits {
+            let bit = (buf[bitpos >> 3] >> (7 - (bitpos & 7))) & 1;
+            v = (v << 1) | bit as u64;
+            bitpos += 1;
+        }
+        *slot = v;
+    }
+    out
+}
+
+#[inline]
+fn unzigzag(z: u64) -> i64 {
+    ((z >> 1) as i64) ^ -((z & 1) as i64)
+}
+
+fn dec_for(pl: &[u8], m: usize, dst: &mut [u8]) {
+    let lo = i64::from_le_bytes(pl[0..8].try_into().unwrap());
+    let bits = pl[8] as u32;
+    let r = bitunpack(&pl[9..], m, bits);
+    let lou = lo as u64;
+    for i in 0..m {
+        wr_u64(dst, i, r[i].wrapping_add(lou));
+    }
+}
+
+fn dec_dfor(pl: &[u8], m: usize, dst: &mut [u8]) {
+    let v0 = i64::from_le_bytes(pl[0..8].try_into().unwrap());
+    let loz = u64::from_le_bytes(pl[8..16].try_into().unwrap());
+    let bits = pl[16] as u32;
+    if m == 0 {
+        return;
+    }
+    wr_i64(dst, 0, v0);
+    if m == 1 {
+        return;
+    }
+    let r = bitunpack(&pl[17..], m - 1, bits);
+    let mut acc = v0;
+    for i in 0..m - 1 {
+        acc = acc.wrapping_add(unzigzag(r[i].wrapping_add(loz)));
+        wr_i64(dst, i + 1, acc);
+    }
+}
+
 /// Transform every block of one column and pick the cheapest codec per block.
 /// Returns (table, payloads): table is (codec u8, plen u32-le) per block.
 #[pyfunction]
@@ -249,6 +304,8 @@ fn decode_column(
             DOD => dec_dod(pl, m, dst),
             XOR => dec_xor(pl, m, dst),
             RLE => dec_rle(pl, m, dst),
+            FOR => dec_for(pl, m, dst),
+            DELTA_FOR => dec_dfor(pl, m, dst),
             other => {
                 return Err(pyo3::exceptions::PyValueError::new_err(format!(
                     "unknown codec id {other}"

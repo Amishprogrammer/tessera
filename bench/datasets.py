@@ -16,6 +16,9 @@ def make(n=200_000, seed=0):
         ],
         # monotonic integer counter (e.g. bytes-served): delta-of-delta
         "monotonic_counter": [np.cumsum(rng.integers(1, 4, n)).astype(np.int64)],
+        # bounded random ints (e.g. status codes / small ids): non-sequential, so
+        # delta is useless and the high bytes are zero -- frame-of-reference wins
+        "bounded_ints": [rng.integers(0, 1000, n).astype(np.int64)],
         # mostly-zero with rare spikes: RLE territory
         "sparse_floats": [np.where(rng.random(n) < 0.01, rng.random(n) * 1000, 0.0)],
         # one dominant value, occasional changes: RLE + entropy
