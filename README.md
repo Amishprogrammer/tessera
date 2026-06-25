@@ -40,6 +40,7 @@ INPUT  time-series columns (int64 timestamps, float64 values)
   ├─ XOR              (smooth floats, Gorilla/Chimp family)
   ├─ RLE              (constant / sparse runs)
   ├─ FOR / delta-FOR  (bit-packed offsets, bounded-range ints)
+  ├─ ANS dict / bins  (rANS entropy: low-cardinality or clustered ints)
   └─ raw              (incompressible fallback)
   │
   ▼  ENTROPY backend  (lzma · zlib · zstd)
@@ -121,10 +122,16 @@ the xz pass now dominates — which motivates a native entropy stage next.
   regresses. Closes the gap to pcodec on bounded-range integers
   (5.89x → 6.34x ≈ pcodec's 6.40x; beats xz and zstd). Decode is in both the
   Rust and pure paths, so blobs stay portable.
-- Native **FSE/tANS** entropy + Pcodec-style **quantile binning + ANS** as an
-  entropy path that *replaces* lzma — the remaining pcodec gap (counters,
-  sparse, smooth) is its entropy coder, not addressable by FOR alone.
-- True **Elf-erase** / Chimp128 packing for the XOR (float) path.
+- *Done (3B):* native **rANS** entropy coder + **dictionary** (`ANS_DICT`,
+  `ANS_DICT_DELTA`) and **bit-length bin** (`ANS_FRAME`, `ANS_DELTA`) codecs,
+  chosen per column against friendly+lzma by true size. Closes the integer gap
+  to pcodec — monotonic counter 34.97x → **39.67x** (pcodec 40.31x), bounded
+  ints **6.39x** ≈ pcodec 6.40x; geomean 9.85x → **10.25x**. rANS encode is
+  native; pure Python provides decode, so blobs stay portable. Block size
+  raised to 16K to amortize the per-block model table.
+- *Next (3C):* the remaining pcodec gap is now entirely on **floats** (sparse,
+  smooth, constant) — needs a sortable-int float transform feeding the ANS path,
+  plus true **Elf-erase** / Chimp128 for the XOR path.
 - Real **Gorilla** baseline + public datasets in the benchmark.
 
 See [`docs/compression-research.md`](docs/compression-research.md) for the cited research basis.

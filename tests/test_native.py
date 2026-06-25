@@ -29,6 +29,24 @@ def _with_native(flag, fn):
         api.USE_NATIVE = old
 
 
+def test_ans_codec_is_selected():
+    """A low-cardinality counter should pick an ANS codec (ids 7-10)."""
+    import struct
+
+    from tessera.entropy import ID_BACKENDS, unsqueeze
+
+    v = np.cumsum(rng.integers(1, 4, 50_000)).astype(np.int64)
+    blob = compress([v])
+    off = 6
+    bid, ncol = blob[off], blob[off + 1]
+    off += 2 + ncol
+    inner = unsqueeze(bytes(blob[off:]), ID_BACKENDS[bid])
+    _n, nblk, _bs = struct.unpack_from("<III", inner, 0)
+    used = {inner[12 + k * 5] for k in range(ncol * nblk)}
+    assert used & {7, 8, 9, 10}, f"no ANS codec used: {used}"
+    assert decompress(blob)[0].tobytes() == v.tobytes()
+
+
 @pytest.mark.parametrize("name", list(CASES))
 @pytest.mark.parametrize("enc_native,dec_native", [(True, True), (False, False), (True, False), (False, True)])
 def test_cross_path_roundtrip(name, enc_native, dec_native):

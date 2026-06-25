@@ -42,7 +42,10 @@ from .entropy import BACKEND_IDS, DEFAULT, ID_BACKENDS, raw_candidates, squeeze,
 
 MAGIC = b"TSRA"
 VERSION = 3
-BLOCK_SIZE = 1024
+# Larger blocks amortize the per-block model overhead of the ANS codecs (the
+# dictionary/freq table is re-sent per block); 16K keeps friendly codecs sharp
+# while letting ANS reach near-entropy. Stored in the blob, so it can change.
+BLOCK_SIZE = 16384
 
 MODE_RAW, MODE_NUMERIC, MODE_TEXT = 0, 1, 2
 
@@ -145,16 +148,20 @@ def _numeric_body(cols, backend, exhaustive):
             t, p = _native.encode_column(c.tobytes(), code, BLOCK_SIZE, exhaustive)
         else:
             t, p = _encode_col(c, code, _FRIENDLY[code])
-        # offset strategy (int only): keep it if it squeezes smaller for this column
-        if exhaustive and code in _OFFSET:
-            to, po = _encode_col(c, code, _OFFSET[code])
+        # offset strategy (int only): self-packed codecs (FOR + ANS family) that
+        # bypass the global pass; keep it if it squeezes smaller for this column
+        if exhaustive and code == 0:
+            if USE_NATIVE and _native is not None:
+                to, po = _native.encode_offset_column(c.tobytes(), code, BLOCK_SIZE)
+            else:
+                to, po = _encode_col(c, code, _OFFSET[code])
             if len(squeeze(po, backend)) < len(squeeze(p, backend)):
                 t, p = to, po
         tparts.append(t)
         pparts.append(p)
     table, payloads = b"".join(tparts), b"".join(pparts)
 
-    inner = struct.pack("<II", n, nblk) + table + payloads
+    inner = struct.pack("<III", n, nblk, BLOCK_SIZE) + table + payloads
     body = bytes([BACKEND_IDS[backend], len(cols)]) + bytes(codes)
     return body + squeeze(inner, backend)
 
@@ -167,10 +174,10 @@ def _numeric_decode(body):
     off += ncol
     inner = unsqueeze(bytes(body[off:]), backend)
 
-    n, nblk = struct.unpack_from("<II", inner, 0)
+    n, nblk, bsize = struct.unpack_from("<III", inner, 0)
     tbl_sz = ncol * nblk * 5
-    table_all = inner[8 : 8 + tbl_sz]
-    payloads_all = inner[8 + tbl_sz :]
+    table_all = inner[12 : 12 + tbl_sz]
+    payloads_all = inner[12 + tbl_sz :]
 
     if USE_NATIVE and _native is not None:
         cols, po = [], 0
@@ -179,7 +186,7 @@ def _numeric_decode(body):
             plen_sum = sum(struct.unpack_from("<I", tcol, k * 5 + 1)[0] for k in range(nblk))
             pcol = payloads_all[po : po + plen_sum]
             po += plen_sum
-            out = _native.decode_column(bytes(tcol), bytes(pcol), n, BLOCK_SIZE, codes[ci])
+            out = _native.decode_column(bytes(tcol), bytes(pcol), n, bsize, codes[ci])
             cols.append(np.frombuffer(out, dtype=_code_dtype(codes[ci])))
         return cols
 
@@ -189,8 +196,8 @@ def _numeric_decode(body):
         for b in range(nblk):
             cid, plen = struct.unpack_from("<BI", table_all, ti)
             ti += 5
-            s = b * BLOCK_SIZE
-            m = min(n, s + BLOCK_SIZE) - s
+            s = b * bsize
+            m = min(n, s + bsize) - s
             parts.append(
                 DECODERS[cid](bytes(payloads_all[io : io + plen]), _code_dtype(codes[ci]), m)
             )

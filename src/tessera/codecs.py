@@ -18,6 +18,8 @@ import struct
 import numpy as np
 
 RAW, DELTA, DELTA_OF_DELTA, XOR, RLE, FOR, DELTA_FOR = 0, 1, 2, 3, 4, 5, 6
+# ANS codecs (encoded only by the native core; pure path provides decode only)
+ANS_FRAME, ANS_DELTA, ANS_DICT, ANS_DICT_DELTA = 7, 8, 9, 10
 
 
 # --------------------------------------------------------------------------- #
@@ -168,6 +170,112 @@ def dec_dfor(raw, dtype, n):
     return out
 
 
+# --------------------------------------------------------------------------- #
+# ANS decode (pure-Python fallback; mirrors the native rANS exactly so native-
+# encoded blobs stay decodable without the extension). Encode is native-only.
+# --------------------------------------------------------------------------- #
+_PROB_BITS = 12
+_PROB_M = 1 << 12
+_RANS_L = 1 << 23
+
+
+def _rans_decode(buf, n, freqs):
+    cum = [0]
+    for f in freqs:
+        cum.append(cum[-1] + f)
+    slot = bytearray(_PROB_M)
+    for s in range(len(freqs)):
+        for sl in range(cum[s], cum[s + 1]):
+            slot[sl] = s
+    out = [0] * n
+    pos = len(buf) - 4
+    x = int.from_bytes(bytes(buf[pos : pos + 4]), "little")
+    for i in range(n):
+        sl = x & (_PROB_M - 1)
+        s = slot[sl]
+        out[i] = s
+        x = freqs[s] * (x >> _PROB_BITS) + sl - cum[s]
+        while x < _RANS_L:
+            pos -= 1
+            x = (x << 8) | buf[pos]
+    return out
+
+
+class _BitReader:
+    def __init__(self, buf):
+        self.b, self.p = buf, 0
+
+    def read(self, bits):
+        v = 0
+        for _ in range(bits):
+            v = (v << 1) | ((self.b[self.p >> 3] >> (7 - (self.p & 7))) & 1)
+            self.p += 1
+        return v
+
+
+def _read_freqs(raw, o, nsym):
+    return [struct.unpack_from("<H", raw, o + 2 * k)[0] for k in range(nsym)], o + 2 * nsym
+
+
+def _ans_residuals(raw, o, n):
+    nbins = raw[o]
+    o += 1
+    freqs, o = _read_freqs(raw, o, nbins)
+    rans_len = struct.unpack_from("<I", raw, o)[0]
+    o += 4
+    bins = _rans_decode(raw[o : o + rans_len], n, freqs)
+    o += rans_len
+    br = _BitReader(raw[o:])
+    res = np.empty(n, dtype=np.uint64)
+    for i in range(n):
+        bl = bins[i]
+        res[i] = np.uint64(0 if bl == 0 else (1 << (bl - 1)) | br.read(bl - 1))
+    return res
+
+
+def _dict_residuals(raw, o, n):
+    nd = struct.unpack_from("<H", raw, o)[0]
+    o += 2
+    dvals = np.frombuffer(raw, np.uint64, nd, o).copy()
+    o += 8 * nd
+    freqs, o = _read_freqs(raw, o, nd)
+    idx = _rans_decode(raw[o:], n, freqs)
+    return dvals[np.asarray(idx, dtype=np.intp)]
+
+
+def _from_deltas(v0, z, n):
+    out = np.empty(n, dtype=np.int64)
+    out[0] = v0
+    out[1:] = np.int64(v0) + np.cumsum(_unzigzag(z), dtype=np.int64)
+    return out
+
+
+def dec_ans_frame(raw, dtype, n):
+    base = struct.unpack_from("<q", raw, 0)[0]
+    res = _ans_residuals(raw, 8, n)
+    return (res + np.uint64(base & 0xFFFFFFFFFFFFFFFF)).view(np.int64)
+
+
+def dec_ans_delta(raw, dtype, n):
+    v0 = struct.unpack_from("<q", raw, 0)[0]
+    if n <= 1:
+        return np.array([v0] * n, dtype=np.int64)
+    base = struct.unpack_from("<Q", raw, 8)[0]
+    z = _ans_residuals(raw, 16, n - 1) + np.uint64(base)
+    return _from_deltas(v0, z, n)
+
+
+def dec_ans_dict(raw, dtype, n):
+    return _dict_residuals(raw, 0, n).view(np.int64)
+
+
+def dec_ans_dict_delta(raw, dtype, n):
+    v0 = struct.unpack_from("<q", raw, 0)[0]
+    if n <= 1:
+        return np.array([v0] * n, dtype=np.int64)
+    return _from_deltas(v0, _dict_residuals(raw, 8, n - 1), n)
+
+
 ENCODERS = {
     RAW: enc_raw,
     DELTA: enc_delta,
@@ -185,6 +293,10 @@ DECODERS = {
     RLE: dec_rle,
     FOR: dec_for,
     DELTA_FOR: dec_dfor,
+    ANS_FRAME: dec_ans_frame,
+    ANS_DELTA: dec_ans_delta,
+    ANS_DICT: dec_ans_dict,
+    ANS_DICT_DELTA: dec_ans_dict_delta,
 }
 
 # Candidate codecs per dtype. RAW is always included so the router can never do
