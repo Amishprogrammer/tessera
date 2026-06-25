@@ -58,6 +58,11 @@ except Exception:  # pragma: no cover - native extension is optional
 # Use the native kernels when built; toggle off for benchmarking the pure path.
 USE_NATIVE = _native is not None
 
+# Backends tried for the numeric global pass (best-of). "none" wins on already-
+# compact ANS/QBIN payloads; zstd/lzma on friendly residuals. brotli-11 is
+# omitted — slow and never wins on numeric residuals here.
+_NUM_BACKENDS = ["none"] + [b for b in ("zstd", "lzma") if b in raw_candidates("max")]
+
 
 # --------------------------------------------------------------------------- #
 # general (RAW / TEXT) path
@@ -167,8 +172,15 @@ def _numeric_body(cols, backend, exhaustive):
     table, payloads = b"".join(tparts), b"".join(pparts)
 
     inner = struct.pack("<III", n, nblk, BLOCK_SIZE) + table + payloads
-    body = bytes([BACKEND_IDS[backend], len(cols)]) + bytes(codes)
-    return body + squeeze(inner, backend)
+    # best-of-backend for the global pass: ANS/QBIN payloads are already compact
+    # so "none" (store) often wins by avoiding framing overhead, while friendly
+    # residuals still want lzma/zstd. Pick the smallest; the id is stored.
+    best_bid, best_body = None, None
+    for bname in _NUM_BACKENDS:
+        comp = squeeze(inner, bname)
+        if best_body is None or len(comp) < len(best_body):
+            best_bid, best_body = BACKEND_IDS[bname], comp
+    return bytes([best_bid, len(cols)]) + bytes(codes) + best_body
 
 
 def _numeric_decode(body):
