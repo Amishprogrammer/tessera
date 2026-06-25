@@ -20,6 +20,7 @@ import numpy as np
 RAW, DELTA, DELTA_OF_DELTA, XOR, RLE, FOR, DELTA_FOR = 0, 1, 2, 3, 4, 5, 6
 # ANS codecs (encoded only by the native core; pure path provides decode only)
 ANS_FRAME, ANS_DELTA, ANS_DICT, ANS_DICT_DELTA, ANS_CENTER = 7, 8, 9, 10, 11
+QBIN = 12
 
 
 # --------------------------------------------------------------------------- #
@@ -299,6 +300,31 @@ def dec_ans_center(raw, dtype, n):
     return _finish(vals, dtype)
 
 
+def dec_qbin(raw, dtype, n):
+    nbins = struct.unpack_from("<H", raw, 0)[0]
+    o = 2
+    blo = np.empty(nbins, np.uint64)
+    obv = [0] * nbins
+    freqs = [0] * nbins
+    for b in range(nbins):
+        blo[b] = struct.unpack_from("<Q", raw, o)[0]
+        obv[b] = raw[o + 8]
+        freqs[b] = struct.unpack_from("<H", raw, o + 9)[0]
+        o += 11
+    rans_len = struct.unpack_from("<I", raw, o)[0]
+    o += 4
+    binid = _rans_decode(raw[o : o + rans_len], n, freqs)
+    o += rans_len
+    br = _BitReader(raw[o:])
+    sval = np.empty(n, np.uint64)
+    for i in range(n):
+        b = binid[i]
+        sval[i] = blo[b] + np.uint64(br.read(obv[b]) if obv[b] else 0)
+    if dtype == np.float64:  # QBIN self-handles the order-preserving inverse
+        return _sortable_to_float(sval).view(np.float64)
+    return (sval ^ _MSB).view(np.int64)
+
+
 ENCODERS = {
     RAW: enc_raw,
     DELTA: enc_delta,
@@ -321,6 +347,7 @@ DECODERS = {
     ANS_DICT: dec_ans_dict,
     ANS_DICT_DELTA: dec_ans_dict_delta,
     ANS_CENTER: dec_ans_center,
+    QBIN: dec_qbin,
 }
 
 # Candidate codecs per dtype. RAW is always included so the router can never do
