@@ -43,9 +43,10 @@ from .entropy import BACKEND_IDS, DEFAULT, ID_BACKENDS, raw_candidates, squeeze,
 MAGIC = b"TSRA"
 VERSION = 3
 # Larger blocks amortize the per-block model overhead of the ANS codecs (the
-# dictionary/freq table is re-sent per block); 16K keeps friendly codecs sharp
-# while letting ANS reach near-entropy. Stored in the blob, so it can change.
-BLOCK_SIZE = 16384
+# dictionary/freq table is re-sent per block). 64K (pcodec's page size) is the
+# knee of the ratio curve; beyond it gains are marginal and random-access
+# granularity suffers. Stored in the blob, so it can change.
+BLOCK_SIZE = 65536
 
 MODE_RAW, MODE_NUMERIC, MODE_TEXT = 0, 1, 2
 
