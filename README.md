@@ -93,19 +93,20 @@ numeric path. `encode` / `decode` remain numeric-only aliases.
 python bench/benchmark.py        # numeric: ratio vs same backend, no transform
 python bench/compare.py          # numeric: vs gzip/bzip2/xz/zstd/brotli/pcodec
 python bench/general.py          # general data: vs the fixed engines (mixed corpus)
-pytest -q                        # bit-exact round-trip (108 cases)
+pytest -q                        # bit-exact round-trip (133 cases)
 ```
 
-Measured standing: on numeric/time-series tessera ranks **#2 of 8** (behind only
-pcodec, the SOTA numeric codec) and beats every general-purpose compressor; on a
-mixed general corpus its best-of-engines selection gives the **highest geomean
-ratio**, beating any single fixed compressor, and it never inflates.
+Measured standing: on numeric/time-series tessera ranks **#2 of 8 at 98% of
+pcodec's geomean ratio** (10.70x vs 10.97x) — integers at parity, beating xz,
+brotli and zstd-22 by 20–55%. On a mixed general corpus its best-of-engines
+selection gives the **highest geomean ratio**, beating any single fixed
+compressor, and it never inflates.
 
 ## Status & roadmap
 
 **Phase 1 (done): pure-Python slice.** General `compress` / `decompress` for
 bytes / str / numeric, adaptive numeric router, best-of-engine general path
-(xz / brotli / zstd / zlib + store-raw), round-trip tests (108), benchmark
+(xz / brotli / zstd / zlib + store-raw), round-trip tests (133), benchmark
 harnesses (numeric, SOTA comparison, general corpus).
 
 **Phase 2 (done): native core.** Rust kernels (`tessera._native`, PyO3/maturin
@@ -129,10 +130,15 @@ the xz pass now dominates — which motivates a native entropy stage next.
   ints **6.39x** ≈ pcodec 6.40x; geomean 9.85x → **10.25x**. rANS encode is
   native; pure Python provides decode, so blobs stay portable. Block size
   raised to 16K to amortize the per-block model table.
-- *Next (3C):* the remaining pcodec gap is now entirely on **floats** (sparse,
-  smooth, constant) — needs a sortable-int float transform feeding the ANS path,
-  plus true **Elf-erase** / Chimp128 for the XOR path.
-- Real **Gorilla** baseline + public datasets in the benchmark.
+- *Done (3C):* float offset coding via an order-preserving f64↔u64 map (so FOR
+  and the ANS codecs apply to floats), a **mode-centered** ANS codec
+  (`ANS_CENTER`: dominant value → free), and a 64K block size. Geomean
+  10.25x → **10.70x (98% of pcodec)**; sine and bounded ints at 100%, counter
+  99%, constant_heavy 97%, random 99%. Optimize loop also tried higher rANS
+  precision and a larger dictionary cap — both reverted (no gain).
+- *Remaining gap:* sparse floats (90% of pcodec) want run-aware bins; true
+  **Elf-erase** / Chimp128 for the XOR path; real **Gorilla** baseline + public
+  datasets in the benchmark.
 
 See [`docs/compression-research.md`](docs/compression-research.md) for the cited research basis.
 
