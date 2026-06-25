@@ -11,10 +11,13 @@ venv/
 .mypy_cache/
 .ruff_cache/
 
-# Rust (Phase 2 native core)
+# Rust build artifacts (workspace + native extension)
+/target/
 native/target/
+crates/*/target/
 *.so
 *.pyd
+# Cargo.lock IS committed (workspace ships a binary, tessera-cli).
 
 # OS / editor
 .DS_Store

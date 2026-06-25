@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/tessera-core",
+    "crates/tessera-cli",
+]
+# `native/` is the existing PyO3 extension; it builds via maturin with its own
+# Cargo.toml and is intentionally excluded from the workspace so `cargo build`
+# at the root does not pull in pyo3.
+exclude = ["native"]
+
+[workspace.package]
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/tessera/tessera"
+
+[profile.release]
+lto = true
+codegen-units = 1

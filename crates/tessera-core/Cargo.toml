@@ -1,0 +1,38 @@
+[package]
+name = "tessera-core"
+version = "0.1.0"
+description = "Pure-Rust core of the tessera compressor: container, router, numeric codecs, entropy backends. The single source of truth for CLI/WASM/Tauri/mobile."
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+# `std` enables file/stream helpers and uses std collections. On by default; the
+# crate currently requires std (wasm32 and iOS both ship std), but the codec
+# bodies are written to stay alloc-friendly for a future no_std pass.
+# `pure-backends` provides the all-target backend set (lzma/zlib/brotli enc+dec,
+# zstd DECODE via ruzstd). `native-codecs` adds C-zstd ENCODE (desktop only).
+default = ["std", "pure-backends"]
+std = []
+pure-backends = []
+native-codecs = ["dep:zstd"]
+
+[dependencies]
+thiserror = "2.0"
+# XZ (LZMA) encode + decode — the DEFAULT backend (id 2).
+lzma-rust2 = "0.16"
+# Brotli encode + decode (id 4).
+brotli = "8.0"
+# zlib via miniz_oxide (id 1).
+flate2 = "1.1"
+# zstd DECODE only on all targets (id 3); pinned >= 0.7.3 (RUSTSEC-2024-0400).
+ruzstd = "0.8"
+# zstd ENCODE — desktop-only, behind `native-codecs`.
+zstd = { version = "0.13", optional = true }
+
+[dev-dependencies]
+# golden-blob round-trip tests read JSON fixtures emitted by the Python build.
+serde_json = "1"
+# conformance test calls lzma-rust2 with the same settings the lzma backend uses
+# and cross-checks against the system `xz`/liblzma binary.
+lzma-rust2 = "0.16"

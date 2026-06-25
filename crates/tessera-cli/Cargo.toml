@@ -1,0 +1,21 @@
+[package]
+name = "tessera-cli"
+version = "0.1.0"
+description = "tessera command-line interface: compress/decompress/inspect any file with the tessera-core codec."
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "tessera"
+path = "src/main.rs"
+
+[features]
+# Forward the desktop encoder set (C-zstd) to tessera-core. Off by default; the
+# pure-Rust backends (lzma default) work everywhere.
+default = []
+native-codecs = ["tessera-core/native-codecs"]
+
+[dependencies]
+tessera-core = { path = "../tessera-core" }
+clap = { version = "4", features = ["derive"] }
