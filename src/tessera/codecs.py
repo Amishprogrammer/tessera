@@ -19,7 +19,7 @@ import numpy as np
 
 RAW, DELTA, DELTA_OF_DELTA, XOR, RLE, FOR, DELTA_FOR = 0, 1, 2, 3, 4, 5, 6
 # ANS codecs (encoded only by the native core; pure path provides decode only)
-ANS_FRAME, ANS_DELTA, ANS_DICT, ANS_DICT_DELTA = 7, 8, 9, 10
+ANS_FRAME, ANS_DELTA, ANS_DICT, ANS_DICT_DELTA, ANS_CENTER = 7, 8, 9, 10, 11
 
 
 # --------------------------------------------------------------------------- #
@@ -292,6 +292,13 @@ def dec_ans_dict_delta(raw, dtype, n):
     return _finish(_from_deltas(v0, _dict_residuals(raw, 8, n - 1), n).view(np.uint64), dtype)
 
 
+def dec_ans_center(raw, dtype, n):
+    modei = struct.unpack_from("<q", raw, 0)[0]
+    res = _ans_residuals(raw, 8, n)
+    vals = np.uint64(modei & 0xFFFFFFFFFFFFFFFF) + _unzigzag(res).view(np.uint64)
+    return _finish(vals, dtype)
+
+
 ENCODERS = {
     RAW: enc_raw,
     DELTA: enc_delta,
@@ -313,6 +320,7 @@ DECODERS = {
     ANS_DELTA: dec_ans_delta,
     ANS_DICT: dec_ans_dict,
     ANS_DICT_DELTA: dec_ans_dict_delta,
+    ANS_CENTER: dec_ans_center,
 }
 
 # Candidate codecs per dtype. RAW is always included so the router can never do

@@ -23,6 +23,7 @@ const ANS_FRAME: u8 = 7;
 const ANS_DELTA: u8 = 8;
 const ANS_DICT: u8 = 9;
 const ANS_DICT_DELTA: u8 = 10;
+const ANS_CENTER: u8 = 11;
 const DICT_CAP: usize = 256; // max distinct values for the dictionary codec
 
 #[inline]
@@ -698,6 +699,44 @@ fn dec_ans_dict_delta(pl: &[u8], m: usize, dst: &mut [u8]) {
     }
 }
 
+// Mode-centered bins: residual = zigzag(value - most-common-value), so a
+// dominant value anywhere in the range collapses to bin 0 (free), unlike the
+// min-framed ANS_FRAME which wastes offset bits on a non-extreme dominant value.
+fn mode_u64(block: &[u8], m: usize) -> u64 {
+    use std::collections::HashMap;
+    let mut h: HashMap<u64, u32> = HashMap::with_capacity(m);
+    let mut best = if m > 0 { rd_u64(block, 0) } else { 0 };
+    let mut bestc = 0u32;
+    for i in 0..m {
+        let v = rd_u64(block, i);
+        let c = h.entry(v).or_insert(0);
+        *c += 1;
+        if *c > bestc {
+            bestc = *c;
+            best = v;
+        }
+    }
+    best
+}
+
+fn enc_ans_center(block: &[u8], m: usize) -> Vec<u8> {
+    let modei = mode_u64(block, m) as i64;
+    let res: Vec<u64> = (0..m)
+        .map(|i| zigzag(rd_i64(block, i).wrapping_sub(modei)))
+        .collect();
+    let mut out = (modei as u64).to_le_bytes().to_vec();
+    out.extend_from_slice(&ans_encode_residuals(&res));
+    out
+}
+
+fn dec_ans_center(pl: &[u8], m: usize, dst: &mut [u8]) {
+    let modei = u64::from_le_bytes(pl[0..8].try_into().unwrap()) as i64;
+    let res = ans_decode_residuals(&pl[8..], m);
+    for i in 0..m {
+        wr_i64(dst, i, modei.wrapping_add(unzigzag(res[i])));
+    }
+}
+
 /// Offset/self-contained strategy: per block pick the smallest of the FOR and
 /// ANS codecs (ints) — these bypass the global entropy pass, so payload size is
 /// the true cost. Floats fall back to RAW (friendly wins them in the A/B).
@@ -736,6 +775,7 @@ fn encode_offset_column(
         cands.push((DELTA_FOR, enc_dfor(buf, m)));
         cands.push((ANS_FRAME, enc_ans_frame(buf, m)));
         cands.push((ANS_DELTA, enc_ans_delta(buf, m)));
+        cands.push((ANS_CENTER, enc_ans_center(buf, m)));
         if let Some(p) = enc_ans_dict(buf, m) {
             cands.push((ANS_DICT, p));
         }
@@ -840,6 +880,7 @@ fn decode_column(
             ANS_DELTA => dec_ans_delta(pl, m, dst),
             ANS_DICT => dec_ans_dict(pl, m, dst),
             ANS_DICT_DELTA => dec_ans_dict_delta(pl, m, dst),
+            ANS_CENTER => dec_ans_center(pl, m, dst),
             other => {
                 return Err(pyo3::exceptions::PyValueError::new_err(format!(
                     "unknown codec id {other}"
