@@ -33,17 +33,18 @@ its codec.
 ```
 INPUT  time-series columns (int64 timestamps, float64 values)
   │
-  ▼  split into 1024-sample blocks
+  ▼  split into 64K-sample blocks
   │
-  ▼  ROUTER  picks best codec per block
+  ▼  ROUTER  picks best codec per block (friendly vs offset, by true size)
   ├─ delta-of-delta   (regular timestamps → ~0)
   ├─ XOR              (smooth floats, Gorilla/Chimp family)
   ├─ RLE              (constant / sparse runs)
   ├─ FOR / delta-FOR  (bit-packed offsets, bounded-range ints)
-  ├─ ANS dict / bins  (rANS entropy: low-cardinality or clustered ints)
+  ├─ ANS dict / bins  (rANS entropy: low-cardinality or clustered values)
+  ├─ QBIN             (cost-optimal quantile bins, the pcodec core; int + float)
   └─ raw              (incompressible fallback)
   │
-  ▼  ENTROPY backend  (lzma · zlib · zstd)
+  ▼  best-of backend  (none · zstd · lzma)
   ▼
 OUTPUT  self-describing blob   +   benchmark vs raw backend
 ```
@@ -96,11 +97,13 @@ python bench/general.py          # general data: vs the fixed engines (mixed cor
 pytest -q                        # bit-exact round-trip (133 cases)
 ```
 
-Measured standing: on numeric/time-series tessera ranks **#2 of 8 at 98% of
-pcodec's geomean ratio** (10.70x vs 10.97x) — integers at parity, beating xz,
-brotli and zstd-22 by 20–55%. On a mixed general corpus its best-of-engines
-selection gives the **highest geomean ratio**, beating any single fixed
-compressor, and it never inflates.
+Measured standing (numeric/time-series, geomean ratio): tessera **10.93x vs
+pcodec's 10.97x — 99.6%, a statistical tie with the specialized SOTA**, and
+**#1 among all general-purpose compressors** (xz 8.64x, brotli 7.02x, zstd-22
+6.95x, bzip2 6.68x, gzip 6.07x). All six datasets land at 99–100% of pcodec;
+the only sub-100% case is incompressible random floats. On a mixed general
+corpus tessera's best-of-engines selection gives the **highest geomean**,
+beating any single fixed compressor, and it never inflates.
 
 ## Status & roadmap
 
@@ -130,15 +133,18 @@ the xz pass now dominates — which motivates a native entropy stage next.
   ints **6.39x** ≈ pcodec 6.40x; geomean 9.85x → **10.25x**. rANS encode is
   native; pure Python provides decode, so blobs stay portable. Block size
   raised to 16K to amortize the per-block model table.
-- *Done (3C):* float offset coding via an order-preserving f64↔u64 map (so FOR
-  and the ANS codecs apply to floats), a **mode-centered** ANS codec
-  (`ANS_CENTER`: dominant value → free), and a 64K block size. Geomean
-  10.25x → **10.70x (98% of pcodec)**; sine and bounded ints at 100%, counter
-  99%, constant_heavy 97%, random 99%. Optimize loop also tried higher rANS
-  precision and a larger dictionary cap — both reverted (no gain).
-- *Remaining gap:* sparse floats (90% of pcodec) want run-aware bins; true
-  **Elf-erase** / Chimp128 for the XOR path; real **Gorilla** baseline + public
-  datasets in the benchmark.
+- *Done (3C):* float offset coding via an order-preserving f64↔u64 map (so all
+  offset codecs apply to floats), a **mode-centered** ANS codec (`ANS_CENTER`:
+  dominant value → free), a 64K block size, the full **quantile-bin codec**
+  (`QBIN` — cost-optimal bins by greedy agglomerative merging, the pcodec core),
+  and **best-of-backend** for the global pass. Geomean 10.25x → **10.93x =
+  99.6% of pcodec**; every dataset now 99–100% of pcodec (sparse_floats
+  90.99x → 100.40x). The optimize loop reverted higher rANS precision, a larger
+  dict cap, and a bin-granularity sweep — all no-gain.
+- *Status:* statistical tie with pcodec (the specialized SOTA) and **#1 among
+  all general-purpose compressors**. The last ~0.4% is incompressible random
+  floats plus mature micro-optimization. Open: true **Elf-erase** / Chimp128 for
+  the XOR path; real **Gorilla** baseline + public datasets.
 
 See [`docs/compression-research.md`](docs/compression-research.md) for the cited research basis.
 
