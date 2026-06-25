@@ -57,6 +57,9 @@ Only hard dependency is **numpy**. The default entropy backend is stdlib
 **lzma** (xz) — strong ratio, no external install, and a fair baseline (the Elf
 paper reports it "matches Xz").
 
+Optional: `bash native/build.sh` compiles the Rust kernels (`tessera._native`)
+for faster encode/decode. Without it, tessera runs fully on pure Python.
+
 ## Use
 
 ```python
@@ -103,9 +106,12 @@ bytes / str / numeric, adaptive numeric router, best-of-engine general path
 (xz / brotli / zstd / zlib + store-raw), round-trip tests (108), benchmark
 harnesses (numeric, SOTA comparison, general corpus).
 
-**Phase 2: native core.** Port the `codecs.py` kernels to Rust via PyO3/maturin
-(`native/`), with Python falling back to pure-Python kernels when the extension
-is absent. Targets the hot loop; needs a Rust toolchain.
+**Phase 2 (done): native core.** Rust kernels (`tessera._native`, PyO3/maturin
+in `native/`) run the whole per-block transform + selection loop; Python falls
+back to the pure path when the extension is absent, and blobs are portable
+between them. Build with `bash native/build.sh`. Kernels are **1.5–11× faster**
+(transform/selection layer); end-to-end on the lzma path is **1.0–1.6×** because
+the xz pass now dominates — which motivates a native entropy stage next.
 
 **Phase 3: ratio upgrades.**
 - True **Elf erase** (zero low mantissa bits → more XOR trailing zeros) and

@@ -1,0 +1,17 @@
+[package]
+name = "tessera-native"
+version = "0.1.0"
+edition = "2021"
+description = "Native (Rust) kernels for tessera: per-block transform + selection"
+license = "MIT"
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.22", features = ["extension-module", "abi3-py39"] }
+
+[profile.release]
+lto = true
+codegen-units = 1

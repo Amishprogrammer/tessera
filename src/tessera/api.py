@@ -38,6 +38,14 @@ BLOCK_SIZE = 1024
 
 MODE_RAW, MODE_NUMERIC, MODE_TEXT = 0, 1, 2
 
+try:
+    from . import _native
+except Exception:  # pragma: no cover - native extension is optional
+    _native = None
+
+# Use the native kernels when built; toggle off for benchmarking the pure path.
+USE_NATIVE = _native is not None
+
 
 # --------------------------------------------------------------------------- #
 # general (RAW / TEXT) path
@@ -97,15 +105,24 @@ def _numeric_body(cols, backend, exhaustive):
     codes = [_dtype_code(c) for c in cols]
     nblk = math.ceil(n / BLOCK_SIZE) if n else 0
 
-    table, payloads = bytearray(), bytearray()
-    for ci, c in enumerate(cols):
-        for b in range(nblk):
-            s = b * BLOCK_SIZE
-            cid, payload = _pick(c[s : s + BLOCK_SIZE], codes[ci], exhaustive)
-            table += struct.pack("<BI", cid, len(payload))
-            payloads += payload
+    if USE_NATIVE and _native is not None:
+        tparts, pparts = [], []
+        for ci, c in enumerate(cols):
+            tb, pl = _native.encode_column(c.tobytes(), codes[ci], BLOCK_SIZE, exhaustive)
+            tparts.append(tb)
+            pparts.append(pl)
+        table, payloads = b"".join(tparts), b"".join(pparts)
+    else:
+        tb, pb = bytearray(), bytearray()
+        for ci, c in enumerate(cols):
+            for b in range(nblk):
+                s = b * BLOCK_SIZE
+                cid, payload = _pick(c[s : s + BLOCK_SIZE], codes[ci], exhaustive)
+                tb += struct.pack("<BI", cid, len(payload))
+                pb += payload
+        table, payloads = bytes(tb), bytes(pb)
 
-    inner = struct.pack("<II", n, nblk) + bytes(table) + bytes(payloads)
+    inner = struct.pack("<II", n, nblk) + table + payloads
     body = bytes([BACKEND_IDS[backend], len(cols)]) + bytes(codes)
     return body + squeeze(inner, backend)
 
@@ -119,21 +136,32 @@ def _numeric_decode(body):
     inner = unsqueeze(bytes(body[off:]), backend)
 
     n, nblk = struct.unpack_from("<II", inner, 0)
-    io = 8
-    table = []
-    for _ in range(ncol * nblk):
-        table.append(struct.unpack_from("<BI", inner, io))
-        io += 5
+    tbl_sz = ncol * nblk * 5
+    table_all = inner[8 : 8 + tbl_sz]
+    payloads_all = inner[8 + tbl_sz :]
 
-    cols, ti = [], 0
+    if USE_NATIVE and _native is not None:
+        cols, po = [], 0
+        for ci in range(ncol):
+            tcol = table_all[ci * nblk * 5 : (ci + 1) * nblk * 5]
+            plen_sum = sum(struct.unpack_from("<I", tcol, k * 5 + 1)[0] for k in range(nblk))
+            pcol = payloads_all[po : po + plen_sum]
+            po += plen_sum
+            out = _native.decode_column(bytes(tcol), bytes(pcol), n, BLOCK_SIZE, codes[ci])
+            cols.append(np.frombuffer(out, dtype=_code_dtype(codes[ci])))
+        return cols
+
+    cols, ti, io = [], 0, 0
     for ci in range(ncol):
         parts = []
         for b in range(nblk):
-            cid, plen = table[ti]
-            ti += 1
+            cid, plen = struct.unpack_from("<BI", table_all, ti)
+            ti += 5
             s = b * BLOCK_SIZE
             m = min(n, s + BLOCK_SIZE) - s
-            parts.append(DECODERS[cid](bytes(inner[io : io + plen]), _code_dtype(codes[ci]), m))
+            parts.append(
+                DECODERS[cid](bytes(payloads_all[io : io + plen]), _code_dtype(codes[ci]), m)
+            )
             io += plen
         cols.append(np.concatenate(parts) if parts else np.empty(0, _code_dtype(codes[ci])))
     return cols
