@@ -1,0 +1,29 @@
+[package]
+name = "tessera-app"
+version = "0.1.0"
+description = "Tessera — adaptive ratio-first file compressor (desktop)"
+edition = "2021"
+license = "MIT"
+default-run = "tessera-app"
+
+[lib]
+# Tauri 2 mobile-ready layout: the app logic lives in a lib, the bin is a thin shim.
+name = "tessera_app_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# the codec — desktop gets the C-zstd encoder via native-codecs.
+tessera-core = { path = "../../../crates/tessera-core", features = ["std", "pure-backends", "native-codecs"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

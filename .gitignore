@@ -15,9 +15,14 @@ venv/
 /target/
 native/target/
 crates/*/target/
+apps/tessera-app/src-tauri/target/
 *.so
 *.pyd
 # Cargo.lock IS committed (workspace ships a binary, tessera-cli).
+
+# Tauri desktop app
+apps/tessera-app/node_modules/
+apps/tessera-app/src-tauri/gen/
 
 # OS / editor
 .DS_Store

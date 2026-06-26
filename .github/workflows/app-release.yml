@@ -1,0 +1,63 @@
+name: app-release
+
+# Builds the Tessera desktop app for macOS, Linux, and Windows.
+# Trigger by pushing a tag like `app-v0.1.0`, or run manually from the Actions tab.
+on:
+  push:
+    tags: ["app-v*"]
+  workflow_dispatch:
+
+jobs:
+  bundle:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-latest        # Apple Silicon (.dmg + .app)
+            args: "--target aarch64-apple-darwin"
+          - platform: macos-latest        # Intel
+            args: "--target x86_64-apple-darwin"
+          - platform: ubuntu-22.04        # .deb + .AppImage
+            args: ""
+          - platform: windows-latest      # .msi + .exe (NSIS)
+            args: ""
+
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # Linux: webkit2gtk + build deps for Tauri.
+      - name: install linux deps
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev \
+            librsvg2-dev patchelf libssl-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "apps/tessera-app/src-tauri -> target"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: install cli
+        working-directory: apps/tessera-app
+        run: npm install
+
+      # tauri-action builds the bundles and, on a tag push, attaches them to a release.
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: apps/tessera-app
+          args: ${{ matrix.args }}
+          tagName: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+          releaseName: "Tessera ${{ github.ref_name }}"
+          releaseDraft: true
+          prerelease: false

@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Tessera</title>
+  <style>
+    :root {
+      --bg: #0f1115;
+      --panel: #171a21;
+      --edge: #262b36;
+      --txt: #e6e9ef;
+      --muted: #8b93a3;
+      --accent: #5b8cff;
+      --good: #46c98b;
+      --bad: #ff6b6b;
+    }
+    * { box-sizing: border-box; }
+    html, body { height: 100%; margin: 0; }
+    body {
+      font: 14px/1.5 -apple-system, "Segoe UI", Roboto, system-ui, sans-serif;
+      background: var(--bg); color: var(--txt);
+      display: flex; flex-direction: column;
+      user-select: none; -webkit-user-select: none;
+    }
+    header { padding: 18px 22px 10px; }
+    h1 { margin: 0; font-size: 18px; letter-spacing: .3px; }
+    h1 small { color: var(--muted); font-weight: 400; font-size: 12px; margin-left: 8px; }
+
+    .modes { display: flex; gap: 6px; padding: 0 22px 12px; }
+    .modes button {
+      flex: 1; padding: 9px; border: 1px solid var(--edge); background: var(--panel);
+      color: var(--muted); border-radius: 9px; cursor: pointer; font-size: 13px;
+    }
+    .modes button.on { color: var(--txt); border-color: var(--accent); background: #1b2230; }
+
+    main { flex: 1; padding: 0 22px 16px; display: flex; flex-direction: column; min-height: 0; }
+
+    #drop {
+      flex: 1; border: 2px dashed var(--edge); border-radius: 14px;
+      display: flex; flex-direction: column; align-items: center; justify-content: center;
+      text-align: center; gap: 10px; color: var(--muted); cursor: pointer;
+      transition: border-color .12s, background .12s; min-height: 150px;
+    }
+    #drop.hover { border-color: var(--accent); background: #141a26; color: var(--txt); }
+    #drop .big { font-size: 15px; color: var(--txt); }
+    #drop .hint { font-size: 12px; }
+
+    .opts { display: flex; align-items: center; gap: 10px; padding: 12px 2px 4px; font-size: 12px; color: var(--muted); }
+    .opts select { background: var(--panel); color: var(--txt); border: 1px solid var(--edge); border-radius: 7px; padding: 5px 8px; }
+    .opts .level-row.hidden { visibility: hidden; }
+
+    #log { margin-top: 10px; display: flex; flex-direction: column; gap: 8px; overflow: auto; max-height: 38vh; }
+    .row {
+      border: 1px solid var(--edge); border-radius: 10px; padding: 10px 12px; background: var(--panel);
+      user-select: text; -webkit-user-select: text;
+    }
+    .row .name { font-size: 13px; word-break: break-all; }
+    .row .meta { font-size: 12px; color: var(--muted); margin-top: 3px; word-break: break-all; }
+    .row.err { border-color: var(--bad); }
+    .row .stat { color: var(--good); font-weight: 600; }
+    .row.err .stat { color: var(--bad); }
+    .spin { color: var(--accent); }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Tessera <small>adaptive ratio-first compressor</small></h1>
+  </header>
+
+  <div class="modes">
+    <button id="m-compress" class="on" data-mode="compress">Compress</button>
+    <button id="m-decompress" data-mode="decompress">Decompress</button>
+    <button id="m-inspect" data-mode="inspect">Inspect</button>
+  </div>
+
+  <main>
+    <div id="drop">
+      <div class="big" id="drop-title">Drop files to compress</div>
+      <div class="hint">or click to choose — output is written next to the source</div>
+    </div>
+
+    <div class="opts">
+      <div class="level-row" id="level-row">
+        Level
+        <select id="level">
+          <option value="max" selected>max (best ratio)</option>
+          <option value="fast">fast</option>
+        </select>
+      </div>
+    </div>
+
+    <div id="log"></div>
+  </main>
+
+  <script>
+    const T = window.__TAURI__;
+    const invoke = T.core.invoke;
+    const { open } = T.dialog;
+
+    let mode = "compress";
+    const drop = document.getElementById("drop");
+    const dropTitle = document.getElementById("drop-title");
+    const levelRow = document.getElementById("level-row");
+    const logEl = document.getElementById("log");
+
+    const TITLES = {
+      compress: "Drop files to compress",
+      decompress: "Drop .tsr files to decompress",
+      inspect: "Drop a .tsr file to inspect",
+    };
+
+    function setMode(m) {
+      mode = m;
+      document.querySelectorAll(".modes button").forEach(b =>
+        b.classList.toggle("on", b.dataset.mode === m));
+      dropTitle.textContent = TITLES[m];
+      levelRow.classList.toggle("hidden", m !== "compress");
+    }
+    document.querySelectorAll(".modes button").forEach(b =>
+      b.addEventListener("click", () => setMode(b.dataset.mode)));
+
+    function fmtBytes(n) {
+      if (n < 1024) return n + " B";
+      const u = ["KB", "MB", "GB", "TB"];
+      let i = -1, v = n;
+      do { v /= 1024; i++; } while (v >= 1024 && i < u.length - 1);
+      return v.toFixed(v < 10 ? 2 : 1) + " " + u[i];
+    }
+    function baseName(p) { return p.split(/[\\/]/).pop(); }
+
+    function addRow(title) {
+      const el = document.createElement("div");
+      el.className = "row";
+      el.innerHTML = `<div class="name">${title}</div><div class="meta spin">working…</div>`;
+      logEl.prepend(el);
+      return el;
+    }
+
+    async function handle(path) {
+      const el = addRow(baseName(path));
+      const meta = el.querySelector(".meta");
+      try {
+        if (mode === "inspect") {
+          const r = await invoke("inspect_path", { input: path });
+          meta.classList.remove("spin");
+          meta.innerHTML = `v${r.version} · mode <b>${r.mode}</b> · backend <b>${r.backend}</b>` +
+            (r.columns != null ? ` · ${r.columns} cols` : "") + ` · ${fmtBytes(r.size)}`;
+          return;
+        }
+        const cmd = mode === "compress" ? "compress_path" : "decompress_path";
+        const level = document.getElementById("level").value;
+        const r = await invoke(cmd, { input: path, level });
+        meta.classList.remove("spin");
+        const pct = mode === "compress"
+          ? `<span class="stat">${r.ratio.toFixed(2)}×</span> smaller`
+          : `<span class="stat">${r.ratio.toFixed(2)}×</span> larger`;
+        meta.innerHTML =
+          `${fmtBytes(r.in_len)} → ${fmtBytes(r.out_len)} · ${pct} · ` +
+          `<b>${r.mode}</b>/${r.backend}<br>→ ${r.output_path}`;
+      } catch (e) {
+        el.classList.add("err");
+        meta.classList.remove("spin");
+        meta.textContent = String(e);
+      }
+    }
+
+    async function pick() {
+      const filters = mode === "compress"
+        ? undefined
+        : [{ name: "Tessera blob", extensions: ["tsr"] }];
+      const sel = await open({ multiple: true, filters });
+      if (!sel) return;
+      for (const p of [].concat(sel)) await handle(p);
+    }
+    drop.addEventListener("click", pick);
+
+    // OS file drag-drop (paths come straight from the platform, not the DOM).
+    T.event.listen("tauri://drag-enter", () => drop.classList.add("hover"));
+    T.event.listen("tauri://drag-leave", () => drop.classList.remove("hover"));
+    T.event.listen("tauri://drag-drop", async (e) => {
+      drop.classList.remove("hover");
+      const paths = (e.payload && e.payload.paths) || [];
+      for (const p of paths) await handle(p);
+    });
+
+    setMode("compress");
+  </script>
+</body>
+</html>

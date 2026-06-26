@@ -1,0 +1,14 @@
+{
+  "name": "tessera-app",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Tessera desktop — adaptive ratio-first file compressor",
+  "scripts": {
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "tauri": "tauri"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2"
+  }
+}

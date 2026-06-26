@@ -7,7 +7,7 @@ members = [
 # `native/` is the existing PyO3 extension; it builds via maturin with its own
 # Cargo.toml and is intentionally excluded from the workspace so `cargo build`
 # at the root does not pull in pyo3.
-exclude = ["native"]
+exclude = ["native", "apps/tessera-app/src-tauri"]
 
 [workspace.package]
 edition = "2021"
