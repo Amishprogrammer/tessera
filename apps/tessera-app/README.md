@@ -1,9 +1,23 @@
 # Tessera desktop
 
 Cross-platform (macOS / Windows / Linux) GUI for the tessera compressor.
-Tauri 2 shell over `tessera-core` — drag a file in to compress, drag a `.tsr`
-in to decompress. Bytes never cross the JS bridge: the UI hands the backend a
-filesystem **path**, Rust does the I/O and codec work.
+Tauri 2 shell over `tessera-core` — drag a file or folder in to compress, drag a
+`.tsr` in to decompress. Bytes never cross the JS bridge: the UI hands the
+backend a filesystem **path**, Rust does the I/O and codec work.
+
+## Large inputs (chunked stream)
+
+`tessera_core::compress` is single-shot — it holds the whole input plus every
+engine's output in RAM, so it does not scale to multi-GB files. Inputs over
+64 MB (and large folders) use `src-tauri/src/stream.rs` instead: the data is
+split into 16 MB blocks, each run through the core codec independently and in
+parallel across cores, then framed. Peak memory is `~workers * 16 MB`
+regardless of total size, so a 1.3 GB folder compresses with bounded RAM. Each
+written block emits an `op-progress` event, so the UI shows a real percentage
+bar. Folders are tarred to a temp file first (also bounded RAM), then streamed;
+decompression reverses it and extracts the tree. Smaller inputs keep the
+single-shot core format (best ratio); the decompressor auto-detects which is
+which from a magic prefix, and pre-existing `.tsr` blobs still open.
 
 ## Layout
 

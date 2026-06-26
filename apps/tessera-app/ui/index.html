@@ -58,6 +58,8 @@
     .bar > i { display: block; height: 100%; width: 40%; background: var(--accent); border-radius: 3px;
                animation: slide 1.1s ease-in-out infinite; }
     @keyframes slide { 0% { margin-left: -40%; } 100% { margin-left: 100%; } }
+    /* determinate: real percentage from backend progress events */
+    .bar.det > i { animation: none; margin-left: 0; width: 0; transition: width .15s linear; }
 
     .opts { display: flex; align-items: center; gap: 10px; padding: 12px 2px 4px; font-size: 12px; color: var(--muted); }
     .opts select { background: var(--panel); color: var(--txt); border: 1px solid var(--edge); border-radius: 7px; padding: 5px 8px; }
@@ -153,9 +155,16 @@
     function baseName(p) { return p.split(/[\\/]/).pop(); }
 
     const VERB = { compress: "Compressing", decompress: "Decompressing", inspect: "Reading" };
+    const PHASE = {
+      bundling: "Bundling", compressing: "Compressing",
+      decompressing: "Decompressing", extracting: "Extracting",
+    };
 
-    // Build a working row with an animated bar + live elapsed timer, shown the
-    // instant a path is accepted (before the slow Rust call returns).
+    let opSeq = 0;
+    const ops = new Map();   // opId -> row element, for routing progress events
+
+    // Build a working row with a progress bar + live timer, shown the instant a
+    // path is accepted (before the slow Rust call returns).
     function addRow(title) {
       const el = document.createElement("div");
       el.className = "row";
@@ -166,16 +175,42 @@
       logEl.prepend(el);
 
       const meta = el.querySelector(".meta");
+      const bar = el.querySelector(".bar");
       const t0 = performance.now();
-      const timer = setInterval(() => {
-        meta.textContent = `${VERB[mode]}… ${((performance.now() - t0) / 1000).toFixed(1)}s`;
-      }, 100);
+      el._prog = null;        // {phase, done, total} from the latest event
 
-      // call when the operation finishes: stop the timer, drop the bar.
+      const render = () => {
+        const s = ((performance.now() - t0) / 1000).toFixed(1) + "s";
+        if (el._prog) {
+          const { phase, done, total } = el._prog;
+          const label = PHASE[phase] || VERB[mode];
+          if (total > 0) {
+            meta.textContent = `${label}… ${Math.floor(done / total * 100)}% · ` +
+              `${fmtBytes(done)} / ${fmtBytes(total)} · ${s}`;
+          } else {
+            meta.textContent = `${label}… ${fmtBytes(done)} · ${s}`;
+          }
+        } else {
+          meta.textContent = `${VERB[mode]}… ${s}`;
+        }
+      };
+      const timer = setInterval(render, 100);
+
+      // backend event → update bar + label
+      el.onProgress = ({ phase, done, total }) => {
+        el._prog = { phase, done, total };
+        if (total > 0) {
+          bar.classList.add("det");
+          bar.querySelector("i").style.width = Math.min(100, done / total * 100) + "%";
+        } else {
+          bar.classList.remove("det");   // unknown total → indeterminate
+        }
+        render();
+      };
+
       el.done = () => {
         clearInterval(timer);
         meta.classList.remove("spin");
-        const bar = el.querySelector(".bar");
         if (bar) bar.remove();
       };
       return el;
@@ -185,6 +220,8 @@
       const el = addRow(baseName(path));
       const capturedMode = mode;                  // mode may change mid-await
       const meta = el.querySelector(".meta");
+      const opId = "op" + (++opSeq);
+      ops.set(opId, el);
       try {
         if (capturedMode === "inspect") {
           const r = await invoke("inspect_path", { input: path });
@@ -194,8 +231,9 @@
           return;
         }
         const cmd = capturedMode === "compress" ? "compress_path" : "decompress_path";
-        const level = document.getElementById("level").value;
-        const r = await invoke(cmd, { input: path, level });
+        const args = { input: path, opId };
+        if (capturedMode === "compress") args.level = document.getElementById("level").value;
+        const r = await invoke(cmd, args);
         el.done();
         const pct = capturedMode === "compress"
           ? `<span class="stat">${r.ratio.toFixed(2)}×</span> smaller`
@@ -207,8 +245,17 @@
         el.done();
         el.classList.add("err");
         meta.textContent = String(e);
+      } finally {
+        ops.delete(opId);
       }
     }
+
+    // single global listener routes every backend tick to its row
+    T.event.listen("op-progress", (e) => {
+      const p = e.payload;
+      const el = p && ops.get(p.id);
+      if (el && el.onProgress) el.onProgress(p);
+    });
 
     // process many paths at once: every row's bar appears immediately, work
     // runs concurrently rather than one-after-another.
