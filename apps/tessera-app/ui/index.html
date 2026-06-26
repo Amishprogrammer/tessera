@@ -45,11 +45,19 @@
     #drop.hover { border-color: var(--accent); background: #141a26; color: var(--txt); }
     #drop .big { font-size: 15px; color: var(--txt); }
     #drop .hint { font-size: 12px; }
-    .folder-btn {
-      margin-top: 6px; padding: 6px 12px; font-size: 12px; cursor: pointer;
+    .pickers { display: flex; gap: 8px; margin-top: 8px; }
+    .pick-btn {
+      padding: 7px 14px; font-size: 12px; cursor: pointer;
       background: #1b2230; color: var(--txt); border: 1px solid var(--accent); border-radius: 7px;
     }
+    .pick-btn:hover { background: #233049; }
     .folder-btn.hidden { display: none; }
+
+    /* indeterminate progress bar shown while a row is working */
+    .bar { height: 4px; border-radius: 3px; background: var(--edge); overflow: hidden; margin-top: 8px; }
+    .bar > i { display: block; height: 100%; width: 40%; background: var(--accent); border-radius: 3px;
+               animation: slide 1.1s ease-in-out infinite; }
+    @keyframes slide { 0% { margin-left: -40%; } 100% { margin-left: 100%; } }
 
     .opts { display: flex; align-items: center; gap: 10px; padding: 12px 2px 4px; font-size: 12px; color: var(--muted); }
     .opts select { background: var(--panel); color: var(--txt); border: 1px solid var(--edge); border-radius: 7px; padding: 5px 8px; }
@@ -82,8 +90,11 @@
   <main>
     <div id="drop">
       <div class="big" id="drop-title">Drop files or folders to compress</div>
-      <div class="hint">or click to choose — output is written next to the source</div>
-      <button id="pick-folder" class="folder-btn">Choose a folder…</button>
+      <div class="hint">output is written next to the source</div>
+      <div class="pickers">
+        <button id="pick-files" class="pick-btn">Choose files…</button>
+        <button id="pick-folder" class="pick-btn folder-btn">Choose folder…</button>
+      </div>
     </div>
 
     <div class="opts">
@@ -108,6 +119,7 @@
     const drop = document.getElementById("drop");
     const dropTitle = document.getElementById("drop-title");
     const levelRow = document.getElementById("level-row");
+    const filesBtn = document.getElementById("pick-files");
     const folderBtn = document.getElementById("pick-folder");
     const logEl = document.getElementById("log");
 
@@ -123,7 +135,10 @@
         b.classList.toggle("on", b.dataset.mode === m));
       dropTitle.textContent = TITLES[m];
       levelRow.classList.toggle("hidden", m !== "compress");
+      // the folder picker only makes sense when compressing; "Choose files"
+      // is relabelled per mode.
       folderBtn.classList.toggle("hidden", m !== "compress");
+      filesBtn.textContent = m === "compress" ? "Choose files…" : "Choose .tsr…";
     }
     document.querySelectorAll(".modes button").forEach(b =>
       b.addEventListener("click", () => setMode(b.dataset.mode)));
@@ -137,66 +152,94 @@
     }
     function baseName(p) { return p.split(/[\\/]/).pop(); }
 
+    const VERB = { compress: "Compressing", decompress: "Decompressing", inspect: "Reading" };
+
+    // Build a working row with an animated bar + live elapsed timer, shown the
+    // instant a path is accepted (before the slow Rust call returns).
     function addRow(title) {
       const el = document.createElement("div");
       el.className = "row";
-      el.innerHTML = `<div class="name">${title}</div><div class="meta spin">working…</div>`;
+      el.innerHTML =
+        `<div class="name">${title}</div>` +
+        `<div class="meta spin">${VERB[mode]}… 0.0s</div>` +
+        `<div class="bar"><i></i></div>`;
       logEl.prepend(el);
+
+      const meta = el.querySelector(".meta");
+      const t0 = performance.now();
+      const timer = setInterval(() => {
+        meta.textContent = `${VERB[mode]}… ${((performance.now() - t0) / 1000).toFixed(1)}s`;
+      }, 100);
+
+      // call when the operation finishes: stop the timer, drop the bar.
+      el.done = () => {
+        clearInterval(timer);
+        meta.classList.remove("spin");
+        const bar = el.querySelector(".bar");
+        if (bar) bar.remove();
+      };
       return el;
     }
 
     async function handle(path) {
       const el = addRow(baseName(path));
+      const capturedMode = mode;                  // mode may change mid-await
       const meta = el.querySelector(".meta");
       try {
-        if (mode === "inspect") {
+        if (capturedMode === "inspect") {
           const r = await invoke("inspect_path", { input: path });
-          meta.classList.remove("spin");
+          el.done();
           meta.innerHTML = `v${r.version} · mode <b>${r.mode}</b> · backend <b>${r.backend}</b>` +
             (r.columns != null ? ` · ${r.columns} cols` : "") + ` · ${fmtBytes(r.size)}`;
           return;
         }
-        const cmd = mode === "compress" ? "compress_path" : "decompress_path";
+        const cmd = capturedMode === "compress" ? "compress_path" : "decompress_path";
         const level = document.getElementById("level").value;
         const r = await invoke(cmd, { input: path, level });
-        meta.classList.remove("spin");
-        const pct = mode === "compress"
+        el.done();
+        const pct = capturedMode === "compress"
           ? `<span class="stat">${r.ratio.toFixed(2)}×</span> smaller`
           : `<span class="stat">${r.ratio.toFixed(2)}×</span> larger`;
         meta.innerHTML =
           `${fmtBytes(r.in_len)} → ${fmtBytes(r.out_len)} · ${pct} · ` +
           `<b>${r.mode}</b>/${r.backend}<br>→ ${r.output_path}`;
       } catch (e) {
+        el.done();
         el.classList.add("err");
-        meta.classList.remove("spin");
         meta.textContent = String(e);
       }
     }
 
-    async function pick() {
+    // process many paths at once: every row's bar appears immediately, work
+    // runs concurrently rather than one-after-another.
+    function handleAll(paths) {
+      for (const p of [].concat(paths)) handle(p);
+    }
+
+    async function pickFiles() {
       const filters = mode === "compress"
         ? undefined
         : [{ name: "Tessera blob", extensions: ["tsr"] }];
       const sel = await open({ multiple: true, filters });
-      if (!sel) return;
-      for (const p of [].concat(sel)) await handle(p);
+      if (sel) handleAll(sel);
     }
-    drop.addEventListener("click", pick);
+
+    filesBtn.addEventListener("click", (ev) => { ev.stopPropagation(); pickFiles(); });
+    drop.addEventListener("click", pickFiles);    // clicking the zone = choose files
 
     folderBtn.addEventListener("click", async (ev) => {
-      ev.stopPropagation();                       // don't trigger the file picker
+      ev.stopPropagation();                       // don't also trigger the file picker
       const sel = await open({ directory: true, multiple: true });
-      if (!sel) return;
-      for (const p of [].concat(sel)) await handle(p);
+      if (sel) handleAll(sel);
     });
 
-    // OS file drag-drop (paths come straight from the platform, not the DOM).
+    // OS drag-drop — works for files AND folders; paths come straight from the
+    // platform, not the DOM.
     T.event.listen("tauri://drag-enter", () => drop.classList.add("hover"));
     T.event.listen("tauri://drag-leave", () => drop.classList.remove("hover"));
-    T.event.listen("tauri://drag-drop", async (e) => {
+    T.event.listen("tauri://drag-drop", (e) => {
       drop.classList.remove("hover");
-      const paths = (e.payload && e.payload.paths) || [];
-      for (const p of paths) await handle(p);
+      handleAll((e.payload && e.payload.paths) || []);
     });
 
     setMode("compress");
