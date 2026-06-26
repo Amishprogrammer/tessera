@@ -211,7 +211,7 @@ fn stream_compress_file(
 
     let mut last = 0u64;
     let out_len = stream::compress(reader, in_len, &mut writer, opts, is_tar_payload, |done| {
-        if done - last >= (16 << 20) || done == in_len {
+        if done - last >= (4 << 20) || done == in_len {
             last = done;
             emit(app, id, "compressing", done, in_len);
         }
@@ -335,7 +335,7 @@ fn decompress_path(app: AppHandle, input: String, op_id: String) -> Result<OpRes
                 let mut last = 0u64;
                 let blob_len = std::fs::metadata(&src).map_err(|e| format!("stat: {e}"))?.len();
                 let (_flags, total) = stream::decompress(reader, &mut w, |done| {
-                    if done - last >= (16 << 20) {
+                    if done - last >= (4 << 20) {
                         last = done;
                         emit(&app, &op_id, "decompressing", done, 0);
                     }
@@ -374,7 +374,7 @@ fn decompress_path(app: AppHandle, input: String, op_id: String) -> Result<OpRes
         let mut w = std::io::BufWriter::new(std::fs::File::create(&dst).map_err(|e| format!("create: {e}"))?);
         let mut last = 0u64;
         let (_flags, _total) = stream::decompress(reader, &mut w, |done| {
-            if done - last >= (16 << 20) {
+            if done - last >= (4 << 20) {
                 last = done;
                 emit(&app, &op_id, "decompressing", done, 0);
             }
